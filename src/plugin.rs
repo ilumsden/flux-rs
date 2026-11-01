@@ -735,3 +735,28 @@ unsafe impl IntoFluxPtr for OwnedPlugin {
 }
 
 unsafe impl<State: PossiblyDroppablePtr<flux_plugin_t>> Send for Plugin<State> {}
+
+pub type PluginEntrypoint = fn(BorrowedPlugin<'_>) -> Result<()>;
+
+#[macro_export]
+macro_rules! __create_plugin_entrypoint_macro {
+    ($user_plugin_init:path) => {
+        const _: $crate::plugin::PluginEntrypoint = $user_jobtap_init;
+
+        #[unsafe(no_mangle)]
+        pub extern "C" fn flux_plugin_init(
+            p: *mut ::flux_sys::core::flux_plugin_t,
+        ) -> ::std::ffi::c_int {
+            let flux_plugin = match unsafe {
+                <$crate::jobtap::Plugin as $crate::BorrowFluxPtrNoArgs>::borrow_ptr(p)
+            } {
+                Ok(jp) => jp,
+                Err(e) => return $crate::error::to_flux_rc(Err(e), None),
+            };
+            let flux_handle = flux_plugin.get_flux().ok();
+            $crate::error::to_flux_rc($user_jobtap_init(flux_plugin), flux_handle.as_ref())
+        }
+    };
+}
+
+pub use crate::__create_plugin_entrypoint_macro as create_plugin_entrypoint;

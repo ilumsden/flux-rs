@@ -436,7 +436,7 @@ macro_rules! __create_jobtap_entrypoint_macro {
     ($user_jobtap_init:path) => {
         const _: $crate::jobtap::JobtapPluginEntrypoint = $user_jobtap_init;
 
-        #[no_mangle]
+        #[unsafe(no_mangle)]
         pub extern "C" fn flux_plugin_init(
             p: *mut ::flux_sys::core::flux_plugin_t,
         ) -> ::std::ffi::c_int {
