@@ -2,15 +2,32 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use xshell::{PushEnv, Shell};
 
+/// Keeps a background Flux instance alive for as long as the guard exists.
+///
+/// The instance's initial program blocks reading its stdin, so dropping the guard
+/// (which closes that pipe) lets the program exit and `flux start` shut the broker
+/// down cleanly. Killing only the `flux start` process would orphan the broker and
+/// the initial program, which keep running and hold on to inherited output pipes.
 pub struct FluxInstanceGuard(std::process::Child);
 
 impl Drop for FluxInstanceGuard {
     fn drop(&mut self) {
+        // Closing stdin tells the initial program to exit
+        drop(self.0.stdin.take());
+        // Give the instance a chance to shut down gracefully, then fall back to a kill
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while Instant::now() < deadline {
+            match self.0.try_wait() {
+                Ok(Some(_)) => return,
+                Ok(None) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => break,
+            }
+        }
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
@@ -18,8 +35,14 @@ impl Drop for FluxInstanceGuard {
 
 pub fn start_flux_instance(sh: &Shell) -> Result<(FluxInstanceGuard, String)> {
     let mut child_proc = Command::new("flux")
-        .args(["start", "sh", "-c", "flux uri --local . && sleep inf"])
+        .args([
+            "start",
+            "sh",
+            "-c",
+            "flux uri --local . && { read _ || true; }",
+        ])
         .current_dir(sh.current_dir())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .context("Failed to spawn Flux instance in the background")?;
