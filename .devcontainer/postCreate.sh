@@ -18,12 +18,12 @@ function on_error {
     echo -e "\033[1;31m========================================================\033[0m"
     echo
     # Make sure any stale success marker is gone so the bashrc check still warns
-    rm -f /usr/local/rustup/.postcreate-oko
+    rm -f /usr/local/rustup/.postcreate-ok
 }
 # Set signal handler to run on error
 trap 'on_error $? $LINENO' ERR
 
-CERT_DIR="/usr/local/share/ca-certificates/extra"
+CERT_DIR="/etc/pki/ca-trust/source/anchors"
 
 # Trust the certificates (e.g., corporate or self-signed CAs)
 # provided in .devcontainer/certs.
@@ -32,12 +32,12 @@ cert_files=("$CERT_DIR"/*.crt "$CERT_DIR"/*.pem)
 if [ ${#cert_files[@]} -gt 0 ]; then
     echo "[postCreate] Found extra CA certificate(s): ${cert_files[*]##*/}"
     echo "[postCreate] Updating system trust store..."
-    sudo update-ca-certificates
+    sudo update-ca-trust extract
 
     # If Cargo is configured to use rusttls instead of the guest OS CA,
     # it will not find the certificates by default. To work around this,
     # create a global config file for Cargo to point it to the certificate
-    # bundle updated by `update-ca-certificates`
+    # bundle updated by `update-ca-trust`
     #
     # Since this is put into the container's global config, it never enters
     # version control.
@@ -45,7 +45,7 @@ if [ ${#cert_files[@]} -gt 0 ]; then
     cat >> "${CARGO_HOME:-/usr/local/cargo}/config.toml" <<'EOF'
 
 [http]
-cainfo = "/etc/ssl/certs/ca-certificates.crt"
+cainfo = "/etc/pki/tls/certs/ca-bundle.crt"
 EOF
 else
     echo "[postCreate] No extra CA certificates found in .devcontainer/certs - skipping."

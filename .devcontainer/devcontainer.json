@@ -2,6 +2,8 @@
   "name": "Flux System in Rust",
   "dockerFile": "Dockerfile",
   "context": "../",
+  "containerUser": "fluxuser",
+  "remoteUser": "fluxuser",
   "customizations": {
     "vscode": {
       "settings": {
@@ -31,13 +33,17 @@
       ]
     }
   },
-  "features": {
-    "ghcr.io/devcontainers/features/github-cli:1": {
-      "version": "latest"
-    }
+  "remoteEnv": {
+    "ANTHROPIC_AUTH_TOKEN": "${localEnv:ANTHROPIC_AUTH_TOKEN}",
+    "ANTHROPIC_BASE_URL": "${localEnv:ANTHROPIC_BASE_URL}",
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+    "LIVAI_API_KEY": "${localEnv:LIVAI_API_KEY}"
   },
   "mounts": [
-    "source=${localWorkspaceFolder}/.devcontainer/certs,target=/usr/local/share/ca-certificates/extra,type=bind,consistency=cached"
+    "source=${localWorkspaceFolder}/.devcontainer/certs,target=/etc/pki/ca-trust/source/anchors,type=bind,consistency=cached",
+    "source=${localEnv:HOME}/.config/opencode,target=/home/fluxuser/.config/opencode,type=bind,consistency=cached",
+    "source=${localEnv:HOME}/.codex,target=/home/fluxuser/.codex,type=bind,consistency=cached",
+    "source=${localEnv:HOME}/.claude,target=/home/fluxuser/.claude,type=bind,consistency=cached"
   ],
   "postCreateCommand": "bash .devcontainer/postCreate.sh",
   "waitFor": "postCreateCommand",
