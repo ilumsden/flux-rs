@@ -6,6 +6,12 @@ use crate::error::{FluxError, Result};
 
 /// A trait defining the interface for Rust objects to be built from raw Flux C pointers
 /// without assuming ownership.
+///
+/// # Safety
+///
+/// Implementations must respect the documented non-owning drop behavior and the pointer and
+/// lifetime requirements of the Flux object they wrap. In particular, exposing a safe method on
+/// the wrapper must not require the caller to uphold additional undocumented pointer invariants.
 pub unsafe trait BorrowFluxPtr: Sized {
     /// The C pointer type, which should almost always come from flux-sys
     type CType;
@@ -16,11 +22,30 @@ pub unsafe trait BorrowFluxPtr: Sized {
     ///
     /// When a Rust object is created with this method, its implementation of `Drop` is expected
     /// to **not** free the underlying C pointer.
+    ///
+    /// # Safety
+    ///
+    /// A non-null `ptr` must identify a live, initialized object of the expected C type and
+    /// remain valid for all uses of the returned wrapper and any references derived from it,
+    /// including cleanup that touches the object. The lifetime is not inferred from the raw
+    /// pointer: it must be chosen so that no safe use can outlive the object.
+    /// The caller must also uphold the wrapped type's aliasing and thread-safety requirements:
+    /// in particular, prevent invalidation of live Rust references and conflicting access through
+    /// other Rust or C aliases, including if a `Send` wrapper is moved to another thread. These
+    /// requirements do not preclude aliases or sequential handoffs when the concrete API permits
+    /// them. Any additional implementation-specific
+    /// requirements on `ptr` or `args` also apply. A null pointer is handled according to the
+    /// implementation's documented behavior; it must not be dereferenced.
     unsafe fn borrow_raw(ptr: *mut Self::CType, args: Self::FromRawArgs) -> Result<Self>;
 }
 
 /// A trait defining the interface for Rust objects to be built from raw Flux C pointers
 /// while assuming ownership.
+///
+/// # Safety
+///
+/// Implementations must adopt and release the reference or allocation according to the wrapped
+/// C type's ownership rules and make their pointer and failure-path requirements clear.
 pub unsafe trait FromFluxPtr: Sized {
     /// The C pointer type, which should almost always come from flux-sys
     type CType;
@@ -30,15 +55,33 @@ pub unsafe trait FromFluxPtr: Sized {
     /// Constructs the Rust type from a Flux C pointer and assumes ownership over the pointer.
     ///
     /// When a Rust object is created with this method, its implementation of `Drop` is expected
-    /// to free the underlying C pointer.
+    /// to release the adopted C allocation or reference using the appropriate destructor.
+    ///
+    /// # Safety
+    ///
+    /// A non-null `ptr` must identify a live, initialized C object of the expected type. The
+    /// caller must transfer one valid allocation or owned reference that may be released by the
+    /// wrapper's destructor, and must not also release that same ownership. Any remaining
+    /// aliases must respect the C type's lifetime, aliasing, and thread-safety rules, including
+    /// after a `Send` wrapper is moved to another thread. The caller must satisfy additional
+    /// implementation-specific requirements on `ptr` and `args` and check the implementation's
+    /// ownership behavior if construction fails. Null handling is implementation-specific.
     unsafe fn from_raw(ptr: *mut Self::CType, args: Self::FromRawArgs) -> Result<Self>;
 }
 
 /// A trait defining convenience wrappers over BorrowFluxPtr when FromRawArgs is `()`
 ///
-/// So long as this trait is brought into scope (i.e., with `use flux_core::FromFluxPtrNoArgs;`),
-/// it will be auto-implemented for any type that implements FromFluxPtr with `FromRawArgs = ()`.
+/// Automatically implemented for each `BorrowFluxPtr<FromRawArgs = ()>` type.
+///
+/// # Safety
+///
+/// Implementations must uphold the same requirements as [`BorrowFluxPtr`].
 pub unsafe trait BorrowFluxPtrNoArgs: BorrowFluxPtr<FromRawArgs = ()> {
+    /// Borrow a C object with no additional arguments.
+    ///
+    /// # Safety
+    ///
+    /// The requirements of [`BorrowFluxPtr::borrow_raw`] apply.
     unsafe fn borrow_ptr(ptr: *mut Self::CType) -> Result<Self> {
         unsafe { Self::borrow_raw(ptr, ()) }
     }
@@ -48,7 +91,16 @@ pub unsafe trait BorrowFluxPtrNoArgs: BorrowFluxPtr<FromRawArgs = ()> {
 ///
 /// So long as this trait is brought into scope (i.e., with `use flux_core::FromFluxPtrNoArgs;`),
 /// it will be auto-implemented for any type that implements FromFluxPtr with `FromRawArgs = ()`.
+///
+/// # Safety
+///
+/// Implementations must uphold the same requirements as [`FromFluxPtr`].
 pub unsafe trait FromFluxPtrNoArgs: FromFluxPtr<FromRawArgs = ()> {
+    /// Adopt a C object with no additional arguments.
+    ///
+    /// # Safety
+    ///
+    /// The requirements of [`FromFluxPtr::from_raw`] apply.
     unsafe fn from_ptr(ptr: *mut Self::CType) -> Result<Self> {
         unsafe { Self::from_raw(ptr, ()) }
     }
@@ -59,15 +111,30 @@ unsafe impl<T: FromFluxPtr<FromRawArgs = ()>> FromFluxPtrNoArgs for T {}
 
 /// A trait defining the interface for obtaining raw Flux C pointers from Rust objects
 /// without assuming ownership.
+///
+/// # Safety
+///
+/// Implementations must return a pointer corresponding to the wrapped object without
+/// transferring its ownership. The returned pointer may only be used in accordance with the
+/// wrapped object's lifetime and the underlying C API's aliasing and threading requirements.
 pub unsafe trait AsFluxPtr: Sized {
     type CType;
 
-    /// Borrows the underlying Flux C pointer.
+    /// Returns a non-owning raw pointer to the underlying Flux C object.
+    ///
+    /// A mutable raw pointer does not itself grant permission to mutate the object or extend
+    /// its lifetime. Code using it must uphold the concrete wrapper's and C API's safety rules.
     fn as_mut_ptr(&self) -> *mut Self::CType;
 }
 
 /// A trait defining the interface for obtaining raw Flux C pointers from Rust objects
 /// while assuming ownership.
+///
+/// # Safety
+///
+/// Implementations must transfer an owned allocation or reference to the recipient without
+/// releasing that same ownership when the wrapper is consumed. They must preserve any
+/// dependencies needed to use and eventually release the transferred C object.
 pub unsafe trait IntoFluxPtr: AsFluxPtr {
     /// Consumes the Rust object and transfers ownership of the C pointer to the caller.
     fn into_raw(self) -> *mut Self::CType;

@@ -11,5 +11,6 @@ mod test_plugin;
 mod test_reactor;
 mod test_request;
 mod test_response;
+mod test_thread_traits;
 mod test_uri;
 mod test_utils;
