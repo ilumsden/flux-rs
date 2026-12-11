@@ -53,6 +53,10 @@ name = "async_driver"
 required-features = ["tokio"]
 
 [[test]]
+name = "async_wrappers"
+required-features = ["tokio"]
+
+[[test]]
 name = "async_driver_smol"
 required-features = ["smol"]
 

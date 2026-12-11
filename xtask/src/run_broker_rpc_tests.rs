@@ -310,11 +310,17 @@ pub fn run_integration_tests(sh: &Shell, args: TestBrokerRpcArgs) -> Result<()> 
                 .run()?;
                 cmd!(
                     sh,
+                    "cargo test --release --features tokio --test async_wrappers"
+                )
+                .run()?;
+                cmd!(
+                    sh,
                     "cargo test --release --features smol --test async_driver_smol"
                 )
                 .run()?;
             } else {
                 cmd!(sh, "cargo test --features tokio --test async_driver").run()?;
+                cmd!(sh, "cargo test --features tokio --test async_wrappers").run()?;
                 cmd!(sh, "cargo test --features smol --test async_driver_smol").run()?;
             }
         });
