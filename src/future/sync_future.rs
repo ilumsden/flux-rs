@@ -2,6 +2,7 @@ use std::any::Any;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_void};
+use std::rc::Rc;
 
 use flux_sys::core::{
     flux_future_and_then, flux_future_aux_get, flux_future_aux_set, flux_future_continue,
@@ -15,7 +16,7 @@ use flux_sys::core::{
     flux_future_wait_for, flux_reactor_t,
 };
 
-use crate::callback_store::{CallbackStore, anchor_reactor, drop_boxed};
+use crate::callback_store::{anchor_reactor, drop_boxed};
 use crate::error::{FluxError, Result, flux_try};
 use crate::flux_log_error;
 use crate::flux_ptr_management::{
@@ -75,6 +76,8 @@ struct AsyncBridgeRegistration {
     /// `then` is a single-slot C API. Once a public synchronous callback has claimed it,
     /// AsyncFluxFuture cannot safely determine whether that callback is still installed.
     sync_then_registered: bool,
+    /// Reject registration while Flux is still setting up a continuation.
+    native_registration_in_progress: bool,
 }
 
 /// A thread-local reference to a Flux future.
@@ -91,14 +94,7 @@ pub struct FluxFuture<State: PossiblyDroppablePtr<flux_future_t> = Owned<flux_fu
 pub type OwnedFluxFuture = FluxFuture<Owned<flux_future_t>>;
 pub type BorrowedFluxFuture<'a> = FluxFuture<Borrowed<'a, flux_future_t>>;
 
-/// Look up (or create) the store that owns every continuation closure registered on one C
-/// future.
-///
-/// The store lives in the future's aux storage, so the closures stay valid for exactly as
-/// long as the C future (and anything else that can still invoke them). Closures are boxed
-/// individually so their addresses, which are handed to C as callback arguments, stay stable
-/// when the list grows. Closures replaced by a later `then` call are kept until the future
-/// is destroyed: C may still be running the old one when the new one is registered.
+/// Look up (or create) private state associated with exactly one C future.
 fn future_local_aux<T: Default>(
     future_ptr: *mut flux_future_t,
     key: &CStr,
@@ -141,6 +137,11 @@ fn reserve_future_continuation_slot(
             "Cannot claim a continuation slot while an AsyncFluxFuture is active".to_string(),
         ));
     }
+    if bridge.native_registration_in_progress {
+        return Err(FluxError::Logic(
+            "Cannot claim a continuation slot during native registration".to_string(),
+        ));
+    }
     if bridge.sync_then_registered && !allow_existing_sync_then {
         return Err(FluxError::Logic(
             "Cannot claim a continuation slot after registering a synchronous then callback"
@@ -163,17 +164,118 @@ fn reserve_future_continuation_slot(
     Ok(())
 }
 
-fn store_continuation(
+type ContinuationCell = RefCell<FutureContinuation>;
+
+/// Owns the strong reference whose `into_raw` pointer Flux receives.
+struct RegisteredContinuation(*const ContinuationCell);
+
+impl RegisteredContinuation {
+    fn new(callback: FutureContinuation) -> Self {
+        Self(Rc::into_raw(Rc::new(RefCell::new(callback))))
+    }
+
+    fn as_arg(&self) -> *mut c_void {
+        self.0.cast_mut().cast()
+    }
+}
+
+impl Drop for RegisteredContinuation {
+    fn drop(&mut self) {
+        // SAFETY: this is the unique raw strong reference created by `new`.
+        // A user capture can panic in Drop, including when a failed
+        // registration is being cleaned up; never let it mask a Flux error.
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
+            drop(Rc::from_raw(self.0))
+        })) {
+            std::mem::forget(panic);
+        }
+    }
+}
+
+#[derive(Default)]
+struct ContinuationSlots {
+    then: Option<Rc<RegisteredContinuation>>,
+    and_then: Option<Rc<RegisteredContinuation>>,
+    or_then: Option<Rc<RegisteredContinuation>>,
+}
+
+#[derive(Clone, Copy)]
+enum ContinuationSlot {
+    Then,
+    AndThen,
+    OrThen,
+}
+
+impl ContinuationSlots {
+    fn get_mut(&mut self, slot: ContinuationSlot) -> &mut Option<Rc<RegisteredContinuation>> {
+        match slot {
+            ContinuationSlot::Then => &mut self.then,
+            ContinuationSlot::AndThen => &mut self.and_then,
+            ContinuationSlot::OrThen => &mut self.or_then,
+        }
+    }
+}
+
+impl Drop for ContinuationSlots {
+    fn drop(&mut self) {
+        // Drop each slot separately so one panicking capture cannot prevent
+        // cleanup of the other slots or unwind through Flux's aux destructor.
+        for callback in [self.then.take(), self.and_then.take(), self.or_then.take()] {
+            if let Err(panic) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(callback)))
+            {
+                std::mem::forget(panic);
+            }
+        }
+    }
+}
+
+/// Publish a stable callback argument before entering C, retaining the previous
+/// cell across registration. Flux may invoke an initializer before returning.
+fn publish_continuation(
     future_ptr: *mut flux_future_t,
+    slot: ContinuationSlot,
     continuation: FutureContinuation,
-) -> Result<*mut c_void> {
-    let store = future_local_aux::<CallbackStore<RefCell<FutureContinuation>>>(
-        future_ptr,
-        CONTINUATIONS_AUX_KEY,
-    )?;
-    // SAFETY: this store is local to this future and only touched by its owner thread.
-    let continuation_ptr = unsafe { (*store).value.push(RefCell::new(continuation)) };
-    Ok(continuation_ptr as *mut c_void)
+) -> Result<(
+    Rc<RegisteredContinuation>,
+    Option<Rc<RegisteredContinuation>>,
+)> {
+    let store = future_local_aux::<RefCell<ContinuationSlots>>(future_ptr, CONTINUATIONS_AUX_KEY)?;
+    let current = Rc::new(RegisteredContinuation::new(continuation));
+    // SAFETY: the future is live and all access is confined to its owner thread.
+    let previous = unsafe { &(*store).value }
+        .borrow_mut()
+        .get_mut(slot)
+        .replace(current.clone());
+    Ok((current, previous))
+}
+
+/// Roll back a failed registration without overwriting a newer reentrant one.
+fn rollback_continuation(
+    future_ptr: *mut flux_future_t,
+    slot: ContinuationSlot,
+    current: &Rc<RegisteredContinuation>,
+    previous: Option<Rc<RegisteredContinuation>>,
+) {
+    let store = unsafe { flux_future_aux_get(future_ptr, CONTINUATIONS_AUX_KEY.as_ptr()) }
+        as *mut FutureLocalAux<RefCell<ContinuationSlots>>;
+    if store.is_null() || unsafe { (*store).owner != future_ptr } {
+        return;
+    }
+    // Drop any replaced callback after releasing the RefCell borrow: its destructor may reenter.
+    let removed = {
+        let mut slots = unsafe { &(*store).value }.borrow_mut();
+        let target = slots.get_mut(slot);
+        if target
+            .as_ref()
+            .is_some_and(|value| Rc::ptr_eq(value, current))
+        {
+            std::mem::replace(target, previous)
+        } else {
+            None
+        }
+    };
+    drop(removed);
 }
 
 /// Report a panic that was caught inside a callback invoked from C.
@@ -229,7 +331,12 @@ extern "C" fn continuation_trampoline(f: *mut flux_future_t, arg: *mut c_void) {
         Ok(future) => future,
         Err(_) => return,
     };
-    let continuation = unsafe { &*(arg as *const RefCell<FutureContinuation>) };
+    // SAFETY: the current slot (or an in-progress registration) owns this Rc
+    // when Flux invokes it, and all operations are on the future's owner thread.
+    let continuation = unsafe {
+        Rc::increment_strong_count(arg as *const ContinuationCell);
+        Rc::from_raw(arg as *const ContinuationCell)
+    };
     // Nested reactor runs can re-enter this continuation. Never create overlapping mutable
     // references to the FnMut; skip a re-entrant invocation instead.
     if let Ok(mut continuation) = continuation.try_borrow_mut()
@@ -237,6 +344,13 @@ extern "C" fn continuation_trampoline(f: *mut flux_future_t, arg: *mut c_void) {
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| continuation(&mut future)))
     {
         report_callback_panic(&future, "continuation", panic);
+    }
+    // A user callback's captured values may panic on drop. Contain this even
+    // when replacement made the invocation the final owner of the old cell.
+    if let Err(panic) =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(continuation)))
+    {
+        std::mem::forget(panic);
     }
     drop(keep_alive);
 }
@@ -345,13 +459,13 @@ impl OwnedFluxFuture {
         // registration may have left callbacks installed, so the claim is never rolled back.
         reserve_future_continuation_slot(future_ptr, false)?;
 
-        // Register the closures with the C future before handing over our reference so that
-        // they are freed with it however the chain ends.
+        // Publish both callbacks before handing the C future to Flux. Each has
+        // its own slot; an active invocation retains its own reference.
         let success_arg = on_success
-            .map(|cb| store_continuation(future_ptr, cb))
+            .map(|cb| publish_continuation(future_ptr, ContinuationSlot::AndThen, cb))
             .transpose()?;
         let error_arg = on_error
-            .map(|cb| store_continuation(future_ptr, cb))
+            .map(|cb| publish_continuation(future_ptr, ContinuationSlot::OrThen, cb))
             .transpose()?;
 
         // Flux adopts this reference on success. On failure it is still ours to release.
@@ -361,7 +475,8 @@ impl OwnedFluxFuture {
         };
 
         let mut next: *mut flux_future_t = std::ptr::null_mut();
-        if let Some(arg) = success_arg {
+        if let Some((callback, _previous)) = success_arg {
+            let arg = callback.as_arg();
             next = unsafe { flux_future_and_then(raw, Some(continuation_trampoline), arg) };
             if next.is_null() {
                 let err = std::io::Error::last_os_error();
@@ -369,7 +484,8 @@ impl OwnedFluxFuture {
                 return Err(FluxError::System("flux_future_and_then", err));
             }
         }
-        if let Some(arg) = error_arg {
+        if let Some((callback, _previous)) = error_arg {
+            let arg = callback.as_arg();
             // If `and_then` was also used, Flux returns the same "next" future again
             let error_next =
                 unsafe { flux_future_or_then(raw, Some(continuation_trampoline), arg) };
@@ -601,7 +717,8 @@ impl<State: PossiblyDroppablePtr<flux_future_t>> FluxFuture<State> {
     /// This is a wrapper around `flux_future_then`. The future needs a reactor (see
     /// `set_reactor`). Flux keeps the callback registered across `reset`, so for a future that
     /// is fulfilled repeatedly (e.g., a streaming RPC) it runs once per fulfillment. The
-    /// callback is owned by the C future and freed with it, whether or not it ever runs.
+    /// callback is owned by the C future until it is replaced or the future is destroyed;
+    /// an invocation in progress retains it until it returns.
     ///
     /// A negative `timeout` means no timeout. Calling `then` again replaces the callback,
     /// unless an `AsyncFluxFuture` currently owns the continuation slot.
@@ -615,12 +732,11 @@ impl<State: PossiblyDroppablePtr<flux_future_t>> FluxFuture<State> {
                 "Cannot replace the continuation while an AsyncFluxFuture is active".to_string(),
             ));
         }
-        // Reserve before calling into Flux: registration can run an initializer synchronously,
-        // and re-entrant wrapper calls must see this slot as occupied even if registration fails.
+        // Reserve before calling Flux, which can synchronously run the initializer.
+        // Keep the markers on failure: Flux versions may differ in partial setup.
         reserve_future_continuation_slot(self.c_future.as_mut_ptr(), true)?;
         unsafe { (*bridge).value.sync_then_registered = true };
-        self.register_then(timeout, Box::new(callback))?;
-        Ok(())
+        self.register_then(timeout, Box::new(callback))
     }
 
     /// Register the continuation for the exclusive async bridge. Kept separate from the
@@ -634,16 +750,34 @@ impl<State: PossiblyDroppablePtr<flux_future_t>> FluxFuture<State> {
 
     fn register_then(&mut self, timeout: f64, callback: FutureContinuation) -> Result<()> {
         let future_ptr = self.c_future.as_mut_ptr();
-        let arg = store_continuation(future_ptr, callback)?;
-        let rc =
-            unsafe { flux_future_then(future_ptr, timeout, Some(continuation_trampoline), arg) };
-        if rc == -1 {
-            // The closure stays in aux storage and is freed with the future
-            return Err(FluxError::System(
-                "flux_future_then",
-                std::io::Error::last_os_error(),
+        let bridge = self.async_bridge_registration()?;
+        if unsafe { (*bridge).value.native_registration_in_progress } {
+            return Err(FluxError::Logic(
+                "Cannot re-register a continuation during native registration".to_string(),
             ));
         }
+        let (current, previous) =
+            publish_continuation(future_ptr, ContinuationSlot::Then, callback)?;
+        let arg = current.as_arg();
+        unsafe { (*bridge).value.native_registration_in_progress = true };
+        let rc =
+            unsafe { flux_future_then(future_ptr, timeout, Some(continuation_trampoline), arg) };
+        // Capture errno before releasing any Rust callback, then allow
+        // destructor-driven reactor dispatch or registration after C returns.
+        let error = (rc == -1).then(std::io::Error::last_os_error);
+        unsafe { (*bridge).value.native_registration_in_progress = false };
+        if rc == -1 {
+            // In Flux 0.89 the failure paths precede installation of the new
+            // callback. Capture errno before cleanup runs user destructors.
+            rollback_continuation(future_ptr, ContinuationSlot::Then, &current, previous);
+            return Err(FluxError::System(
+                "flux_future_then",
+                error.expect("failed registration"),
+            ));
+        }
+        // Release the old slot after Flux has installed the new pointer.
+        // A nested registration may already have superseded `current`.
+        drop(previous);
         Ok(())
     }
 
@@ -660,6 +794,11 @@ impl<State: PossiblyDroppablePtr<flux_future_t>> FluxFuture<State> {
         if registration.active_id.is_some() {
             return Err(FluxError::Logic(
                 "This Flux future already has an active AsyncFluxFuture wrapper".to_string(),
+            ));
+        }
+        if registration.native_registration_in_progress {
+            return Err(FluxError::Logic(
+                "Cannot create an AsyncFluxFuture during native registration".to_string(),
             ));
         }
         let chain_marker = future_local_aux::<bool>(self.c_future.as_mut_ptr(), CHAIN_AUX_KEY)?;

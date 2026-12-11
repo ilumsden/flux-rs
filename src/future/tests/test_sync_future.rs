@@ -210,6 +210,157 @@ fn then_callback_is_freed_when_future_is_dropped_without_firing() {
 }
 
 #[test]
+fn replacing_then_releases_previous_callback_and_last_reference_releases_slot() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (mut future, _reactor) = make_future_with_reactor();
+    let alias = future.clone();
+
+    for expected in 0..16 {
+        let guard = DropCounter(drops.clone());
+        future
+            .then(-1.0, move |_| {
+                let _keep = &guard;
+            })
+            .unwrap();
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            expected,
+            "each replacement must release the previous callback immediately"
+        );
+    }
+    drop(future);
+    assert_eq!(drops.load(Ordering::SeqCst), 15);
+    drop(alias);
+    assert_eq!(drops.load(Ordering::SeqCst), 16);
+}
+
+#[test]
+fn then_self_replacement_keeps_running_callback_alive_until_return() {
+    let old_drops = Arc::new(AtomicUsize::new(0));
+    let new_drops = Arc::new(AtomicUsize::new(0));
+    let calls = Rc::new(Cell::new(0));
+    let replacement_ok = Rc::new(Cell::new(false));
+    let drops_during_callback = Rc::new(Cell::new(usize::MAX));
+    let old_guard = DropCounter(old_drops.clone());
+    let old_drops_in_cb = old_drops.clone();
+    let new_drops_in_cb = new_drops.clone();
+    let calls_in_cb = calls.clone();
+    let replacement_ok_in_cb = replacement_ok.clone();
+    let drops_in_cb = drops_during_callback.clone();
+    let (mut future, mut reactor) = make_future_with_reactor();
+    future
+        .then(-1.0, move |f| {
+            let _keep = &old_guard;
+            // FnMut cannot move its captures out; move a fresh guard into the replacement.
+            let replacement_guard = DropCounter(new_drops_in_cb.clone());
+            let calls = calls_in_cb.clone();
+            replacement_ok_in_cb.set(
+                f.then(-1.0, move |_| {
+                    let _keep = &replacement_guard;
+                    calls.set(calls.get() + 1);
+                })
+                .is_ok(),
+            );
+            drops_in_cb.set(old_drops_in_cb.load(Ordering::SeqCst));
+        })
+        .unwrap();
+
+    future.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert!(replacement_ok.get());
+    assert_eq!(
+        drops_during_callback.get(),
+        0,
+        "in-flight callback was freed"
+    );
+    assert_eq!(old_drops.load(Ordering::SeqCst), 1);
+    assert_eq!(new_drops.load(Ordering::SeqCst), 0);
+    future.reset().unwrap();
+    future.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(calls.get(), 1);
+    drop(future);
+    assert_eq!(new_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn rejected_then_keeps_async_callback_live_and_drops_rejected_capture() {
+    use std::task::Wake;
+
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (future, mut reactor) = make_future_with_reactor();
+    let mut producer = future.clone();
+    let mut async_future = AsyncFluxFuture::new(future).unwrap();
+    let wake_count = Arc::new(Counter(AtomicUsize::new(0)));
+    let waker = Waker::from(wake_count.clone());
+    assert!(
+        Pin::new(&mut async_future)
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    let guard = DropCounter(drops.clone());
+    assert!(
+        producer
+            .then(-1.0, move |_| {
+                let _keep = &guard;
+            })
+            .is_err()
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    producer.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(wake_count.0.load(Ordering::SeqCst), 1);
+    assert!(
+        Pin::new(&mut async_future)
+            .poll(&mut Context::from_waker(&waker))
+            .is_ready()
+    );
+}
+
+#[test]
+fn failed_native_then_registration_keeps_previous_callback() {
+    use flux_sys::core::flux_future_set_reactor;
+
+    let old_drops = Arc::new(AtomicUsize::new(0));
+    let rejected_drops = Arc::new(AtomicUsize::new(0));
+    let old_guard = DropCounter(old_drops.clone());
+    let calls = Rc::new(Cell::new(0));
+    let calls_in_cb = calls.clone();
+    let (mut future, mut reactor) = make_future_with_reactor();
+    future
+        .then(-1.0, move |_| {
+            let _keep = &old_guard;
+            calls_in_cb.set(calls_in_cb.get() + 1);
+        })
+        .unwrap();
+
+    // A missing reactor makes Flux reject the replacement before changing its callback slot.
+    // Restore the same reactor immediately; the wrapper's owned reactor reference remains alive.
+    let raw = future.c_future.as_mut_ptr();
+    unsafe { flux_future_set_reactor(raw, std::ptr::null_mut()) };
+    let rejected_guard = DropCounter(rejected_drops.clone());
+    let result = future.then(-1.0, move |_| {
+        let _keep = &rejected_guard;
+    });
+    unsafe { flux_future_set_reactor(raw, reactor.c_reactor.as_mut_ptr()) };
+    assert!(result.is_err());
+    assert_eq!(old_drops.load(Ordering::SeqCst), 0);
+    assert_eq!(rejected_drops.load(Ordering::SeqCst), 1);
+    future.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(calls.get(), 1);
+    drop(future);
+    assert_eq!(old_drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
 fn then_callback_runs_when_future_is_fulfilled() {
     let calls = Arc::new(AtomicUsize::new(0));
     let calls_in_cb = calls.clone();
@@ -274,6 +425,64 @@ fn callbacks_can_capture_thread_local_state() {
     future.fulfill(None::<Box<()>>).unwrap();
     reactor.run(ReactorFlags::NOWAIT).unwrap();
     assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn initializer_cannot_recursively_register_then() {
+    let nested_rejected = Rc::new(Cell::new(false));
+    let nested_result = nested_rejected.clone();
+    let mut future = FluxFuture::new(move |future| {
+        nested_result.set(future.then(-1.0, |_| {}).is_err());
+    })
+    .unwrap();
+    let reactor = Reactor::new().unwrap();
+    future.set_reactor(&reactor).unwrap();
+    future.then(-1.0, |_| {}).unwrap();
+    assert!(nested_rejected.get());
+}
+
+#[test]
+fn initializer_cannot_rearm_async_bridge_during_native_registration() {
+    let nested_rejected = Rc::new(Cell::new(false));
+    let observed = nested_rejected.clone();
+    let mut future = FluxFuture::new(move |future| {
+        observed.set(AsyncFluxFuture::new(future.to_owned().unwrap()).is_err());
+    })
+    .unwrap();
+    let reactor = Reactor::new().unwrap();
+    future.set_reactor(&reactor).unwrap();
+    let bridge = AsyncFluxFuture::new(future).unwrap();
+    assert!(nested_rejected.get());
+    drop(bridge);
+}
+
+#[test]
+fn panicking_replaced_callback_is_contained_and_registration_remains_usable() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = PanicOnDrop(drops.clone());
+    let (mut future, _reactor) = make_future_with_reactor();
+    future
+        .then(-1.0, move |_| {
+            let _keep = &guard;
+        })
+        .unwrap();
+    future.then(-1.0, |_| {}).unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    future.then(-1.0, |_| {}).unwrap();
+}
+
+#[test]
+fn panicking_rejected_callback_does_not_mask_native_error() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = PanicOnDrop(drops.clone());
+    let mut future = FluxFuture::new(|_| {}).unwrap();
+    let error = future
+        .then(-1.0, move |_| {
+            let _keep = &guard;
+        })
+        .unwrap_err();
+    assert_eq!(error.to_errno(), libc::EINVAL);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]

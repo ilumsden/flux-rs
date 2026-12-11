@@ -10,17 +10,12 @@
 //! destructor runs exactly when the C object is destroyed:
 //!
 //! * [`aux_get_or_create`] finds (or creates) a Rust value stored under a private key.
-//! * [`CallbackStore`] is a value that owns a list of boxed items whose addresses stay stable
-//!   (so they can be handed to C as callback arguments) until the C object is destroyed.
 //! * [`anchor_reactor`] ties a reference on a reactor to the C object that points at it.
 //!
 //! Callbacks that Flux may run re-entrantly, or that can unregister themselves while running,
 //! additionally hold their own `Arc` reference for the duration of each invocation (see
 //! `msg_handler_trampoline`), so the state they use cannot be freed underneath them.
 //!
-//! Items are never freed before the C object is destroyed, even when they are replaced or
-//! unregistered. Flux can still be running a callback at that moment (e.g., a callback that
-//! unregisters itself), so freeing early would be a use-after-free.
 
 use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
@@ -84,37 +79,6 @@ impl<F> CallbackCell<F> {
     /// invocation.
     pub(crate) fn try_borrow_mut(&self) -> Option<std::cell::RefMut<'_, F>> {
         self.callback.try_borrow_mut().ok()
-    }
-}
-
-/// Owns boxed values whose addresses are stable and which are freed together.
-pub(crate) struct CallbackStore<T> {
-    items: Vec<*mut T>,
-}
-
-impl<T> Default for CallbackStore<T> {
-    fn default() -> Self {
-        Self { items: Vec::new() }
-    }
-}
-
-impl<T> CallbackStore<T> {
-    /// Move `value` to the heap and return a pointer to it that stays valid until the store
-    /// (and therefore the C object that owns the store) is destroyed.
-    pub(crate) fn push(&mut self, value: T) -> *mut T {
-        let ptr = Box::into_raw(Box::new(value));
-        self.items.push(ptr);
-        ptr
-    }
-}
-
-impl<T> Drop for CallbackStore<T> {
-    fn drop(&mut self) {
-        for ptr in self.items.drain(..) {
-            // Contain a panic in one item's destructor so the remaining items are still freed
-            let boxed = unsafe { Box::from_raw(ptr) };
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || drop(boxed)));
-        }
     }
 }
 

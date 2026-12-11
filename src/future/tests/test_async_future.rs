@@ -97,10 +97,9 @@ fn new_returns_ok_for_cloned_future() {
 // =========================================================================
 // Drop safety
 //
-// Dropping an AsyncFluxFuture before the callback fires must not panic or
-// corrupt memory. The c_callback holds an Arc clone, so dropping _inner
-// only decrements the Rust-side Arc; the C-side Arc is reclaimed in the
-// callback if it fires later, or leaked if it never fires.
+// The C future owns its continuation. Dropping an AsyncFluxFuture before the
+// callback fires releases its waker and any undelivered result; the callback
+// state is released with the C future.
 // =========================================================================
 
 #[test]
@@ -136,6 +135,251 @@ fn multiple_constructions_do_not_panic() {
             let _af = AsyncFluxFuture::new(future).unwrap();
         }
     });
+}
+
+#[test]
+fn dropping_pending_future_releases_registered_waker() {
+    use std::cell::Cell;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use crate::reactor::{Reactor, ReactorFlags};
+
+    struct Counter(AtomicUsize);
+    impl Wake for Counter {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+    struct ResultDrop(Rc<Cell<bool>>);
+    impl Drop for ResultDrop {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    let mut reactor = Reactor::new().unwrap();
+    let mut native = FluxFuture::new(|_| {}).unwrap();
+    native.set_reactor(&reactor).unwrap();
+    let mut producer = native.clone();
+    let mut future = AsyncFluxFuture::new(native).unwrap();
+    let counter = Arc::new(Counter(AtomicUsize::new(0)));
+    let weak = Arc::downgrade(&counter);
+    let waker = Waker::from(counter);
+    assert!(matches!(
+        Pin::new(&mut future).poll(&mut Context::from_waker(&waker)),
+        Poll::Pending
+    ));
+    drop(waker);
+    assert!(weak.upgrade().is_some(), "future must retain its waker");
+    drop(future);
+    assert!(
+        weak.upgrade().is_none(),
+        "dropping the future must release its waker"
+    );
+    let result_dropped = Rc::new(Cell::new(false));
+    producer
+        .fulfill(Some(Box::new(ResultDrop(result_dropped.clone()))))
+        .unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    drop(producer);
+    assert!(
+        result_dropped.get(),
+        "late result must not keep the C future alive"
+    );
+}
+
+#[test]
+fn repeated_async_bridge_registrations_release_previous_rc_capture() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use crate::reactor::Reactor;
+
+    struct DropCounter(Rc<Cell<usize>>);
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.set(self.0.get() + 1);
+        }
+    }
+
+    let reactor = Reactor::new().unwrap();
+    let mut future = FluxFuture::new(|_| {}).unwrap();
+    future.set_reactor(&reactor).unwrap();
+    let drops = Rc::new(Cell::new(0));
+    let mut previous = None;
+    for iteration in 0..32 {
+        let id = future.begin_async_bridge().unwrap();
+        let captured = Rc::new(DropCounter(drops.clone()));
+        let weak = Rc::downgrade(&captured);
+        future
+            .then_for_async_bridge(-1.0, move |_| {
+                let _keep = &captured;
+            })
+            .unwrap();
+        if let Some(previous) = previous.take() {
+            assert!(
+                std::rc::Weak::<DropCounter>::upgrade(&previous).is_none(),
+                "replacement retained an older async callback"
+            );
+        }
+        assert_eq!(drops.get(), iteration);
+        previous = Some(weak);
+        future.end_async_bridge(id);
+    }
+    assert!(previous.as_ref().unwrap().upgrade().is_some());
+    drop(future);
+    assert!(previous.unwrap().upgrade().is_none());
+    assert_eq!(drops.get(), 32);
+}
+
+#[test]
+fn repeated_async_rewrap_releases_each_completed_waker() {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use crate::reactor::{Reactor, ReactorFlags};
+
+    struct CountWake(Arc<AtomicUsize>);
+    #[allow(clippy::manual_noop_waker)]
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {}
+    }
+    impl Drop for CountWake {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let mut reactor = Reactor::new().unwrap();
+    let mut native = FluxFuture::new(|_| {}).unwrap();
+    native.set_reactor(&reactor).unwrap();
+    let mut producer = native.clone();
+    let drops = Arc::new(AtomicUsize::new(0));
+    for expected in 1..=32 {
+        let mut bridge = AsyncFluxFuture::new(native).unwrap();
+        let waker = Waker::from(Arc::new(CountWake(drops.clone())));
+        assert!(
+            Pin::new(&mut bridge)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        drop(waker);
+        producer.fulfill(None::<Box<()>>).unwrap();
+        reactor.run(ReactorFlags::NOWAIT).unwrap();
+        let Poll::Ready(mut completed) =
+            Pin::new(&mut bridge).poll(&mut Context::from_waker(Waker::noop()))
+        else {
+            panic!("async bridge did not complete");
+        };
+        drop(bridge);
+        assert_eq!(drops.load(Ordering::SeqCst), expected);
+        completed.reset().unwrap();
+        native = completed;
+    }
+}
+
+#[test]
+fn callback_waker_can_synchronously_poll_reset_and_rewrap() {
+    use std::cell::{Cell, RefCell};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::rc::Rc;
+    use std::sync::Arc;
+    use std::task::{Context, Poll, Wake, Waker};
+
+    use crate::reactor::{Reactor, ReactorFlags};
+
+    thread_local! {
+        static ON_WAKE: RefCell<Option<Box<dyn FnMut()>>> = RefCell::new(None);
+    }
+    struct ClearCallback;
+    impl Drop for ClearCallback {
+        fn drop(&mut self) {
+            ON_WAKE.with(|callback| *callback.borrow_mut() = None);
+        }
+    }
+    struct InlineWake;
+    impl Wake for InlineWake {
+        fn wake(self: Arc<Self>) {
+            ON_WAKE.with(|callback| {
+                if let Some(callback) = callback.borrow_mut().as_mut() {
+                    callback();
+                }
+            });
+        }
+    }
+    struct CountWake(std::sync::atomic::AtomicUsize);
+    impl Wake for CountWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    let mut reactor = Reactor::new().unwrap();
+    let mut native = FluxFuture::new(|_| {}).unwrap();
+    native.set_reactor(&reactor).unwrap();
+    let mut producer = native.clone();
+    let current = Rc::new(RefCell::new(Some(AsyncFluxFuture::new(native).unwrap())));
+    let completed = Rc::new(Cell::new(false));
+    let current_on_wake = current.clone();
+    let completed_on_wake = completed.clone();
+    let _clear_callback = ClearCallback;
+    ON_WAKE.with(|callback| {
+        *callback.borrow_mut() = Some(Box::new(move || {
+            let mut current = current_on_wake.borrow_mut();
+            let future = current.as_mut().expect("registered future");
+            let Poll::Ready(mut native) =
+                Pin::new(future).poll(&mut Context::from_waker(Waker::noop()))
+            else {
+                return;
+            };
+            native.reset().unwrap();
+            let next = AsyncFluxFuture::new(native).unwrap();
+            *current = Some(next);
+            completed_on_wake.set(true);
+        }));
+    });
+    let waker = Waker::from(Arc::new(InlineWake));
+    assert!(
+        Pin::new(current.borrow_mut().as_mut().unwrap())
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    producer.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert!(
+        completed.get(),
+        "waker must synchronously poll and re-arm the future"
+    );
+    ON_WAKE.with(|callback| *callback.borrow_mut() = None);
+    let counter = Arc::new(CountWake(std::sync::atomic::AtomicUsize::new(0)));
+    let next_waker = Waker::from(counter.clone());
+    assert!(
+        Pin::new(current.borrow_mut().as_mut().unwrap())
+            .poll(&mut Context::from_waker(&next_waker))
+            .is_pending()
+    );
+    producer.fulfill(Some(Box::new(73_u32))).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(counter.0.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let Poll::Ready(native) = Pin::new(current.borrow_mut().as_mut().unwrap())
+        .poll(&mut Context::from_waker(Waker::noop()))
+    else {
+        panic!("re-armed future did not complete");
+    };
+    assert_eq!(unsafe { *(native.get().unwrap() as *const u32) }, 73);
 }
 
 // =========================================================================
