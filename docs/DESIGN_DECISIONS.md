@@ -78,8 +78,9 @@ thread; async integration does not make those objects `Send`.
     cooperative and worker lifetimes still depend on the selected executor.
 
 Async-driver tests are organized as unit tests under `src/async_driver/tests/` and broker-backed
-integration tests in `tests/async_driver.rs`; the latter are included in `cargo xtask
-test-broker-rpc`. This organization does not imply that Phase 2 is complete.
+integration tests in `tests/async_driver.rs`, `tests/async_driver_smol.rs`, and
+`tests/async_wrappers.rs`; all are included in `cargo xtask test-broker-rpc`. This organization
+does not imply that Phase 2 is complete.
 
 Phase 2 is not complete. The remaining `Send`/`Sync` and owner-thread audits, cross-thread safety
 of independently copied messages, and unsafe `get_flux` use need to be resolved and verified
@@ -138,10 +139,12 @@ The following verifications passed on Dec 11, 2026; rerun relevant checks after 
 - `cargo fmt --all -- --check`
 - `cargo clippy --all-targets --all-features -- -D warnings` for the default package
 - `cargo check --workspace --all-targets --all-features`
-- `timeout 600 flux start cargo test --all-features`: 1,141 unit tests, 11 integration tests, and 7 doctests
+- `timeout 600 flux start cargo test --all-features`: 1,154 unit tests, 13 integration tests, and 7
+  doctests, before the final initializer-reentrancy regression test, which passed separately
 - `cargo xtask test-broker-rpc`: success with the real Tokio broker module and streaming
-- Valgrind: `async_driver` 46 tests after the Dec 11 refactor, zero errors and zero definite leaks.
-  Earlier `future` (120) and `msg_handler` (37) runs also passed, before that refactor.
+- Valgrind: `future` 131 tests after bounded continuation slots, zero errors and zero definite
+  leaks. Earlier `async_driver` (46) and `msg_handler` (37) runs also passed. These checks do not
+  cover the separate teardown-reentrancy hazard documented in `OUTSTANDING_ISSUES.md`.
 
 ## Phase 2 completion status
 
@@ -152,3 +155,8 @@ return an error without registering/running the callbacks. Tokio single-thread m
 Flux tasks on the caller thread and rejects blocking-handler registration. Verification results
 are recorded above with their timing qualification. They do not establish completion of Phase 2;
 rerun relevant checks after subsequent edits.
+
+Known issues outside the scheduled phase work are recorded in `OUTSTANDING_ISSUES.md` for eventual
+migration to GitHub once the code is upstreamed to `flux-framework/flux-rs`. In particular, the
+user has explicitly deferred the rare future teardown/reactor-reentrancy case; recording it does
+not schedule its implementation as part of Phase 2.
