@@ -1,7 +1,6 @@
+use semver::Version;
 use std::cell::RefCell;
 use std::env;
-
-use semver::Version;
 
 thread_local! {
     static KNOWN_CFGS: RefCell<Vec<&'static str>> = const { RefCell::new(Vec::new()) };
@@ -21,13 +20,22 @@ macro_rules! create_conditional_compilation_var {
 }
 
 fn declare_check_cfgs() {
+    // KNOWN_CFGS.with(|cfgs| {
+    //     let known = cfgs.borrow();
+    //     if known.is_empty() {
+    //         return;
+    //     }
+    //     let joined = known.join(", ");
+    //     println!("cargo::rustc-check-cfg=cfg({joined})");
+    // });
     KNOWN_CFGS.with(|cfgs| {
         let known = cfgs.borrow();
         if known.is_empty() {
             return;
         }
-        let joined = known.join(", ");
-        println!("cargo::rustc-check-cfg=cfg({joined})");
+        for cfg_name in known.iter() {
+            println!("cargo::rustc-check-cfg=cfg({})", *cfg_name);
+        }
     });
 }
 
@@ -53,6 +61,9 @@ fn add_core_conditional_compilation_checks() {
 }
 
 fn main() {
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    println!("cargo:rerun-if-changed=Cargo.toml");
+    println!("cargo:rerun-if-changed=build.rs");
     add_core_conditional_compilation_checks();
     declare_check_cfgs();
 }
