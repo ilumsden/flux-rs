@@ -6,7 +6,7 @@ use std::ops::Deref;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use chrono::{Local, TimeZone, Timelike};
+use jiff::{Timestamp, Zoned};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -67,7 +67,8 @@ impl JobDependencyList {
         I: IntoIterator,
         I::Item: ToString,
     {
-        let today = Local::now().date_naive();
+        let tz = jiff::tz::TimeZone::system();
+        let today = Zoned::now().date();
         let result: Vec<String> = items
             .into_iter()
             .map(|i| i.to_string())
@@ -76,15 +77,16 @@ impl JobDependencyList {
                     && let Ok(ts_float) = timestamp_str.parse::<f64>()
                 {
                     let secs = ts_float.trunc() as i64;
-                    let nsecs = (ts_float.fract() * 1_000_000_000.0) as u32;
-                    if let chrono::LocalResult::Single(dt) = Local.timestamp_opt(secs, nsecs) {
-                        let mut formatted_dep = if dt.date_naive() == today {
-                            format!("begin@{}", dt.format("%H:%M"))
+                    let nsecs = (ts_float.fract() * 1_000_000_000.0) as i32;
+                    if let Ok(ts) = Timestamp::new(secs, nsecs) {
+                        let dt = ts.to_zoned(tz.clone());
+                        let mut formatted_dep = if dt.date() == today {
+                            format!("begin@{}", dt.strftime("%H:%M"))
                         } else {
-                            format!("begin@{}", dt.format("%b%d-%H:%M"))
+                            format!("begin@{}", dt.strftime("%b%d-%H:%M"))
                         };
                         if dt.second() > 0 {
-                            formatted_dep.push_str(&format!(":{}", dt.format("%S")));
+                            formatted_dep.push_str(&format!(":{}", dt.strftime("%S")));
                         }
                         return formatted_dep;
                     }
