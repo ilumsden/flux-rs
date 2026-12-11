@@ -105,7 +105,8 @@ impl<'a, State: PossiblyDroppablePtr<flux_t>> Job<'a, State> {
             *self.id,
             c_exc_type.as_ptr(),
             sev.as_raw() as _,
-            c_msg.map(|cm| cm.as_ptr()).unwrap_or(std::ptr::null()),
+            // Borrow (not move) the CString so it outlives the C call
+            c_msg.as_ref().map_or(std::ptr::null(), |cm| cm.as_ptr()),
         ))?;
         unsafe { FluxFuture::from_ptr(future_ptr) }
     }
@@ -115,9 +116,10 @@ impl<'a, State: PossiblyDroppablePtr<flux_t>> Job<'a, State> {
         let future_ptr = flux_try!(flux_job_cancel(
             self.handle.h.as_mut_ptr(),
             *self.id,
+            // Borrow (not move) the CString so it outlives the C call
             c_reason
-                .map(|cstr| cstr.as_ptr())
-                .unwrap_or(std::ptr::null()),
+                .as_ref()
+                .map_or(std::ptr::null(), |cstr| cstr.as_ptr()),
         ))?;
         unsafe { FluxFuture::from_ptr(future_ptr) }
     }

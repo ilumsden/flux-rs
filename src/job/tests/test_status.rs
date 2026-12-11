@@ -12,7 +12,8 @@ use crate::job::status::JobStatus;
 
 /// Create a JobStatus wrapping a dummy empty wait_all future.
 fn make_dummy_status() -> JobStatus {
-    let future = create_wait_all_future::<Owned<flux_future_t>>(HashMap::new())
+    // The empty collective has no child aliases to outlive it.
+    let future = unsafe { create_wait_all_future::<Owned<flux_future_t>>(HashMap::new()) }
         .expect("Failed to create dummy wait_all future");
     JobStatus::from(future)
 }

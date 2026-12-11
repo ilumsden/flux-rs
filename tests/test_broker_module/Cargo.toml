@@ -5,10 +5,11 @@ edition = "2024"
 publish = false
 
 [dependencies]
-flux-core = { path = "../../" }
+flux-core = { path = "../../", features = ["tokio"] }
 clap = { version = "4.5", features = ["derive"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "net", "time"] }
 
 [lib]
 crate-type = ["cdylib"]

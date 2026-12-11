@@ -89,7 +89,7 @@ impl FluxError {
         } else {
             self.to_errno()
         };
-        unsafe { *::libc::__errno_location() = errno_val };
+        errno::set_errno(errno::Errno(errno_val));
     }
 }
 

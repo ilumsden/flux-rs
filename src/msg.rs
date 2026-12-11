@@ -16,8 +16,7 @@ use flux_sys::core::{
     flux_msg_is_local, flux_msg_is_noresponse, flux_msg_is_private, flux_msg_is_streaming,
     flux_msg_set_cred, flux_msg_set_errnum, flux_msg_set_flag, flux_msg_set_matchtag,
     flux_msg_set_nodeid, flux_msg_set_noresponse, flux_msg_set_payload, flux_msg_set_private,
-    flux_msg_set_seq, flux_msg_set_streaming, flux_msg_set_string, flux_msg_set_topic, flux_msg_t,
-    flux_msg_typestr,
+    flux_msg_set_seq, flux_msg_set_streaming, flux_msg_set_topic, flux_msg_t, flux_msg_typestr,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -155,6 +154,13 @@ impl From<&MessageMatch> for flux_match {
     }
 }
 
+/// A Flux message, confined to the thread on which it is used.
+///
+/// ```compile_fail
+/// use flux_core::msg::OwnedMessage;
+/// fn assert_send<T: Send>() {}
+/// assert_send::<OwnedMessage>();
+/// ```
 pub struct Message<State: PossiblyDroppablePtr<flux_msg_t> = Owned<flux_msg_t>> {
     pub(crate) c_msg: FluxPtr<flux_msg_t, State>,
 }
@@ -177,13 +183,21 @@ impl OwnedMessage {
 }
 
 impl<State: PossiblyDroppablePtr<flux_msg_t>> Message<State> {
-    pub fn try_clone(&self, copy_payload: bool) -> Result<OwnedMessage> {
+    /// Create an independent copy, including its payload.
+    pub fn try_clone(&self) -> Result<OwnedMessage> {
+        OwnedMessage::try_from(self)
+    }
+
+    /// Create an independent copy, optionally including its payload.
+    pub fn try_clone_with_payload(&self, copy_payload: bool) -> Result<OwnedMessage> {
         let new_msg_ptr = flux_try!(flux_msg_copy(self.c_msg.as_mut_ptr(), copy_payload))?;
         Ok(Message {
             c_msg: FluxPtr::create_owned(new_msg_ptr, flux_msg_destroy)?,
         })
     }
 
+    /// Retain the same message by incrementing its Flux reference count.
+    /// Use [`Message::try_clone`] for an independent copy instead.
     pub fn to_owned(&self) -> OwnedMessage {
         let new_ptr = unsafe { flux_msg_incref(self.c_msg.as_mut_ptr()) };
         Message { c_msg: FluxPtr::create_owned(new_ptr as *mut flux_msg_t, flux_msg_destroy).expect("The 'flux_msg_incref' function returned NULL, which indicates that the Message being cloned has memory corruption") }
@@ -247,6 +261,11 @@ impl<State: PossiblyDroppablePtr<flux_msg_t>> Message<State> {
             self.c_msg.as_mut_ptr(),
             &mut c_str as *mut *const c_char
         ))?;
+        if c_str.is_null() {
+            return Err(FluxError::Logic(
+                "flux_msg_get_topic returned a NULL topic".to_string(),
+            ));
+        }
         Ok(unsafe { CStr::from_ptr(c_str).to_str()?.to_owned() })
     }
 
@@ -255,6 +274,15 @@ impl<State: PossiblyDroppablePtr<flux_msg_t>> Message<State> {
     }
 
     pub fn set_payload(&mut self, data: &[u8]) -> Result<()> {
+        // Some Flux versions retain the old payload length when a replacement
+        // is shorter. Clear first to ensure the new value has the correct length.
+        if self.has_payload() {
+            flux_try!(empty_ok flux_msg_set_payload(
+                self.c_msg.as_mut_ptr(),
+                std::ptr::null(),
+                0,
+            ))?;
+        }
         flux_try!(empty_ok
             flux_msg_set_payload(
                 self.c_msg.as_mut_ptr(),
@@ -282,6 +310,10 @@ impl<State: PossiblyDroppablePtr<flux_msg_t>> Message<State> {
             &mut buf as *mut *const c_void,
             &mut size,
         ))?;
+        if buf.is_null() || size == 0 {
+            // `slice::from_raw_parts` requires a non-NULL pointer even for empty slices
+            return Ok(&[]);
+        }
         Ok(unsafe { std::slice::from_raw_parts(buf as *const u8, size as _) })
     }
 
@@ -303,16 +335,23 @@ impl<State: PossiblyDroppablePtr<flux_msg_t>> Message<State> {
 
     pub fn set_string(&mut self, val: &str) -> Result<()> {
         let c_val = CString::new(val)?;
-        flux_try!(empty_ok flux_msg_set_string(self.c_msg.as_mut_ptr(), c_val.as_ptr()))
+        self.set_payload(c_val.as_bytes_with_nul())
     }
 
-    pub fn get_string(&self) -> Result<&str> {
+    /// Get the string payload of the message.
+    ///
+    /// Returns `Ok(None)` if the message has no payload.
+    pub fn get_string(&self) -> Result<Option<&str>> {
         let mut c_str_ptr: *const c_char = std::ptr::null();
         flux_try!(flux_msg_get_string(
             self.c_msg.as_mut_ptr(),
             &mut c_str_ptr as *mut *const c_char,
         ))?;
-        Ok(unsafe { CStr::from_ptr(c_str_ptr).to_str()? })
+        // flux_msg_get_string succeeds with a NULL string when the message has no payload
+        if c_str_ptr.is_null() {
+            return Ok(None);
+        }
+        Ok(Some(unsafe { CStr::from_ptr(c_str_ptr).to_str()? }))
     }
 
     pub fn set_nodeid(&mut self, nodeid: u32) -> Result<()> {
@@ -467,7 +506,7 @@ impl<State: PossiblyDroppablePtr<flux_msg_t>> TryFrom<&Message<State>> for Owned
     type Error = FluxError;
 
     fn try_from(value: &Message<State>) -> std::prelude::v1::Result<Self, Self::Error> {
-        value.try_clone(true)
+        value.try_clone_with_payload(true)
     }
 }
 
@@ -514,5 +553,3 @@ unsafe impl<State: PossiblyDroppablePtr<flux_msg_t>> AsFluxPtr for Message<State
 unsafe impl IntoFluxPtr for OwnedMessage {
     define_into_flux_ptr_body!(c_msg);
 }
-
-unsafe impl<State: PossiblyDroppablePtr<flux_msg_t>> Send for Message<State> {}

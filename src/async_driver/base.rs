@@ -1,111 +1,111 @@
+use std::future::Future;
+#[cfg(feature = "tokio")]
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
-use std::sync::Arc;
 use std::time::Duration;
 
 use convert_case::ccase;
-use parking_lot::ReentrantMutex;
 
 use crate::duration::FluxDuration;
 use crate::error::{FluxError, Result};
 use crate::handle::{OwnedFluxHandle, PollEvents};
-use crate::reactor::{FluxReactorThread, OwnedReactor, ReactorFlags};
+use crate::reactor::ReactorFlags;
 
-pub trait AsyncDriver:
-    Sized
-    + TryFrom<Arc<ReentrantMutex<OwnedFluxHandle>>, Error = FluxError>
-    + TryFrom<FluxReactorThread, Error = FluxError>
-{
-    fn spawn(&mut self) -> Result<()>;
+/// Lifecycle shared by the runtime-specific, thread-affine Flux drivers.
+///
+/// A driver and all Flux objects it owns must remain on the thread which drives
+/// the reactor. `start` schedules processing; the caller must drive the local
+/// executor (for example by calling `wait` or `run`) for it to make progress.
+pub trait AsyncDriver {
+    type Shutdown: ShutdownToken;
+
+    /// Return a clone of this driver's cancellation signal.
+    fn shutdown_token(&self) -> Self::Shutdown;
+    fn initialize(&mut self, handle: OwnedFluxHandle) -> Result<()>;
+    fn start(&mut self) -> Result<()>;
     fn stop(&mut self) -> Result<()>;
+    fn is_running(&self) -> bool;
+    fn wait(&mut self) -> Result<()>;
 
-    fn spawn_async_driver(handle: Arc<ReentrantMutex<OwnedFluxHandle>>) -> Result<Self> {
-        let mut driver = Self::try_from(handle)?;
-        driver.spawn()?;
-        Ok(driver)
-    }
-
-    fn spawn_reactor_thread(reactor: OwnedReactor) -> Result<Self> {
-        let flux_reactor_thread = FluxReactorThread::new(reactor);
-        let mut driver = Self::try_from(flux_reactor_thread)?;
-        driver.spawn()?;
-        Ok(driver)
+    fn run(&mut self) -> Result<()> {
+        self.start()?;
+        self.wait()
     }
 }
 
-pub trait AsyncWaitableDriver: AsyncDriver {
-    fn wait(&mut self) -> impl std::future::Future<Output = Result<()>> + Send;
+/// A runtime-independent interface to a cloneable shutdown signal.
+///
+/// Cancelling is idempotent, wakes all current waiters, and is observed by
+/// waiters registered after cancellation. No Flux object is held in the token.
+/// Import this trait to call its methods on `SmolShutdownToken`.
+pub trait ShutdownToken: Clone + Send + Sync + 'static {
+    fn cancel(&self);
+    fn is_cancelled(&self) -> bool;
+    fn cancelled(&self) -> impl Future<Output = ()> + Send;
 }
 
-pub struct RawFdWrapper(pub RawFd);
+#[cfg(feature = "tokio")]
+pub(super) struct RawFdWrapper(pub RawFd);
 
+#[cfg(feature = "tokio")]
 impl AsRawFd for RawFdWrapper {
     fn as_raw_fd(&self) -> RawFd {
         self.0
     }
 }
 
+#[cfg(feature = "tokio")]
 impl AsFd for RawFdWrapper {
     fn as_fd(&self) -> BorrowedFd<'_> {
         unsafe { BorrowedFd::borrow_raw(self.0) }
     }
 }
 
-pub(super) enum WaitResult {
-    FdReadable,
-    Timeout,
-    Shutdown,
-}
-
 pub(super) fn get_default_reactor_sleep_duration(driver_name: &str) -> Duration {
-    let env_var_name = format!(
+    let name = format!(
         "FLUX_CORE_RS_{}_DRIVER_REACTOR_SLEEP",
         ccase!(constant, driver_name)
     );
-    if let Ok(val) = std::env::var(env_var_name) {
-        let flux_dur = FluxDuration::from(val.as_str());
-        match f64::try_from(flux_dur) {
-            Ok(parsed_duration) => return Duration::from_secs_f64(parsed_duration),
-            Err(e) => println!("Invalid reactor sleep duration, defaulting to 50ms:\n{e}"),
+    if let Ok(val) = std::env::var(name) {
+        let parsed = f64::try_from(FluxDuration::from(val.as_str()));
+        if let Ok(seconds) = parsed
+            && seconds.is_finite()
+            && seconds > 0.0
+            && let Ok(duration) = Duration::try_from_secs_f64(seconds)
+            && !duration.is_zero()
+        {
+            return duration;
         }
+        eprintln!("Invalid reactor sleep duration, defaulting to 50ms");
     }
     Duration::from_millis(50)
 }
 
-pub(super) fn get_poll_fd_for_async(
-    handle: Arc<ReentrantMutex<OwnedFluxHandle>>,
-) -> Result<RawFdWrapper> {
-    handle.lock().get_pollfd().map(RawFdWrapper)
+pub(super) fn validate_reactor_sleep_duration(duration: Duration) -> Result<()> {
+    if duration.is_zero() || duration == Duration::MAX {
+        return Err(FluxError::Logic(
+            "Reactor sleep duration must be nonzero and finite".into(),
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn process_readable_event_for_async(
-    handle: Arc<ReentrantMutex<OwnedFluxHandle>>,
+    handle: &OwnedFluxHandle,
     check_poll_events: bool,
 ) -> Result<()> {
-    let locked_handle = handle.lock();
-    // 1. Get reactor. Also, get pollevents if `check_poll_events` is `true`
-    let mut reactor = locked_handle.get_reactor()?.to_owned()?;
+    let mut reactor = handle.get_reactor()?.to_owned()?;
     let pollevents = check_poll_events
-        .then(|| locked_handle.get_pollevents())
+        .then(|| handle.get_pollevents())
         .transpose()?;
-    // 2. Tick the reactor ONCE without blocking.
+    if pollevents.is_some_and(|events| events.contains(PollEvents::POLLERR)) {
+        return Err(FluxError::Logic("Flux handle experienced a POLLERR".into()));
+    }
     if let Some(events) = pollevents {
-        if (events & PollEvents::POLLIN) != PollEvents::NONE
-            || (events & PollEvents::POLLOUT) != PollEvents::NONE
-        {
+        if events.intersects(PollEvents::POLLIN | PollEvents::POLLOUT) {
             reactor.run(ReactorFlags::NOWAIT)?;
         }
     } else {
         reactor.run(ReactorFlags::NOWAIT)?;
     }
-
-    // 3. Handle errors
-    if let Some(events) = pollevents
-        && (events & PollEvents::POLLERR) != PollEvents::NONE
-    {
-        return Err(FluxError::Logic(
-            "Flux handle experienced a POLLERR".to_string(),
-        ));
-    }
-
     Ok(())
 }

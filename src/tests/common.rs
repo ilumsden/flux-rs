@@ -1,24 +1,12 @@
-use std::sync::OnceLock;
-
-use parking_lot::{Mutex, MutexGuard};
-
-use crate::handle::{FluxHandle, HandleFlags, OwnedFluxHandle};
+use crate::handle::{FluxHandle, HandleFlags};
 
 // -----------------------------------------------------------------------------
 // Shared Flux handle
 //
-// A single FluxHandle is created on first use and reused for the lifetime of
-// the test binary.  This avoids the overhead of opening/closing a handle per
-// test and ensures all tests that need a live Flux instance share the same
-// connection.
-//
-// NOTE: adjust `FluxHandle::open()` to whatever your actual constructor is
-// called.  If `FluxHandle` is already `Sync`, you can drop the `Mutex` and use
-// `OnceLock<FluxHandle>` directly.
+// Each invocation creates its own handle on the current test thread. Flux
+// handles and their aliases cannot safely be shared across test threads.
 // -----------------------------------------------------------------------------
-static FLUX_HANDLE: OnceLock<Mutex<OwnedFluxHandle>> = OnceLock::new();
-
-/// Acquire a lock on the shared `FluxHandle` and pass a reference to `f`.
+/// Open a thread-local `FluxHandle` and pass a reference to `f`.
 ///
 /// Usage (from any test module in the crate):
 /// ```ignore
@@ -35,12 +23,7 @@ pub fn with_handle<F, R>(f: F) -> R
 where
     F: FnOnce(&FluxHandle) -> R,
 {
-    let guard: MutexGuard<FluxHandle> = FLUX_HANDLE
-        .get_or_init(|| {
-            let h = FluxHandle::new_from_str_uri("", HandleFlags::NONE)
-                .expect("Failed to open Flux handle for testing");
-            Mutex::new(h)
-        })
-        .lock();
-    f(&guard)
+    let handle = FluxHandle::new_from_str_uri("", HandleFlags::NONE)
+        .expect("Failed to open Flux handle for testing");
+    f(&handle)
 }

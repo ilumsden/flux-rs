@@ -1,5 +1,6 @@
-use std::ffi::{CString, c_void};
+use std::ffi::{CStr, CString, c_void};
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 use flux_sys::core::{
     flux_incref, flux_job_result_t, flux_jobtap_dependency_add, flux_jobtap_dependency_remove,
@@ -9,10 +10,12 @@ use flux_sys::core::{
     flux_jobtap_job_subscribe, flux_jobtap_job_unsubscribe, flux_jobtap_priority_unavail,
     flux_jobtap_prolog_finish, flux_jobtap_prolog_start, flux_jobtap_raise_exception,
     flux_jobtap_reject_job, flux_jobtap_reprioritize_all, flux_jobtap_reprioritize_job,
-    flux_jobtap_service_register, flux_jobtap_service_register_ex, flux_plugin_t,
+    flux_jobtap_service_register, flux_jobtap_service_register_ex, flux_plugin_aux_get,
+    flux_plugin_aux_set, flux_plugin_t,
 };
 use indexmap::IndexMap;
 
+use crate::callback_store::aux_get_or_create;
 use crate::error::{FluxError, FluxReturnType, Result, flux_try};
 use crate::flux_ptr_management::{
     AsFluxPtr, BorrowFluxPtr, Borrowed, FromFluxPtr, FromFluxPtrNoArgs, Owned, PossiblyDroppablePtr,
@@ -20,12 +23,28 @@ use crate::flux_ptr_management::{
 use crate::handle::{AuxThinPtrWrapper, FluxHandle};
 use crate::job::{JobEventSeverity, JobId, JobResultCode};
 use crate::msg::MessageRolemask;
-use crate::msg_handler::{MsgHandlerCallback, msg_handler_trampoline};
+use crate::msg_handler::{HandlerCallbackCell, MsgHandlerCallback, msg_handler_trampoline};
 use crate::plugin::{Plugin, PluginArgs};
 
 pub struct JobtapPlugin<State: PossiblyDroppablePtr<flux_plugin_t> = Owned<flux_plugin_t>> {
     plugin: Plugin<State>,
-    _cb_boxes: IndexMap<String, MsgHandlerCallback>,
+}
+
+/// Aux storage key for the callbacks registered with [`JobtapPlugin::register_service`].
+const SERVICES_AUX_KEY: &CStr = c"flux.rust.jobtap_services";
+
+/// The Rust callbacks behind the services a jobtap plugin has registered, keyed by method.
+///
+/// Flux keeps a raw pointer to each callback for as long as the service is registered, which
+/// is until the C plugin is destroyed. They therefore live in the C plugin's own aux storage
+/// and not in the `JobtapPlugin` wrapper, which is routinely just a borrowed view that is
+/// dropped long before the C plugin is.
+///
+/// Flux frees the service's message handler without ever invoking it, so it does not matter
+/// whether this store or the handler is destroyed first when the plugin goes away.
+#[derive(Default)]
+struct JobtapServices {
+    cells: IndexMap<String, Rc<HandlerCallbackCell>>,
 }
 
 pub type OwnedJobtapPlugin = JobtapPlugin<Owned<flux_plugin_t>>;
@@ -35,7 +54,6 @@ impl OwnedJobtapPlugin {
     pub fn new() -> Result<Self> {
         Ok(Self {
             plugin: Plugin::new()?,
-            _cb_boxes: IndexMap::new(),
         })
     }
 }
@@ -51,32 +69,73 @@ impl<State: PossiblyDroppablePtr<flux_plugin_t>> JobtapPlugin<State> {
         unsafe { FluxHandle::from_ptr(flux_ptr_for_rust) }
     }
 
+    /// Register `callback` to handle requests to `job-manager.<plugin name>.<method>`.
+    ///
+    /// The callback is owned by the plugin and lives until the C plugin is destroyed, so this
+    /// is safe to call on a borrowed plugin such as the one given to `flux_plugin_init`.
+    /// Registering the same method twice is an error because Flux still refers to the first
+    /// callback.
     pub fn register_service(
         &mut self,
         method: &str,
-        mut callback: MsgHandlerCallback,
+        callback: MsgHandlerCallback,
         rolemask: Option<MessageRolemask>,
     ) -> Result<()> {
         let c_method = CString::new(method)?;
-        let arg_ptr = &mut callback as *mut MsgHandlerCallback as *mut c_void;
-        if let Some(rmask) = rolemask {
+        // Reserve the callback cell in plugin-owned storage before publishing its raw pointer
+        // to Flux. Keep only the stable store pointer across the FFI call, not a Rust borrow.
+        let services = self.services_mut()? as *mut JobtapServices;
+        if unsafe { (*services).cells.contains_key(method) } {
+            return Err(FluxError::Logic(format!(
+                "A jobtap service is already registered for method '{method}'"
+            )));
+        }
+        let cell = HandlerCallbackCell::new(callback);
+        let arg_ptr = cell.as_arg();
+        unsafe {
+            (*services).cells.insert(method.to_string(), cell);
+        }
+
+        let registration = if let Some(rmask) = rolemask {
             flux_try!(flux_jobtap_service_register_ex(
                 self.plugin.as_mut_ptr(),
                 c_method.as_ptr(),
                 rmask.bits(),
                 Some(msg_handler_trampoline),
                 arg_ptr,
-            ))?;
+            ))
         } else {
             flux_try!(flux_jobtap_service_register(
                 self.plugin.as_mut_ptr(),
                 c_method.as_ptr(),
                 Some(msg_handler_trampoline),
                 arg_ptr,
-            ))?;
+            ))
         };
-        self._cb_boxes.insert(method.to_string(), callback);
+        if let Err(err) = registration {
+            // Flux's registration contract leaves no handler installed on failure. Remove
+            // the reserved cell so a later retry can use the same method.
+            let removed = unsafe { (*services).cells.shift_remove(method) };
+            drop(removed);
+            return Err(err);
+        }
         Ok(())
+    }
+
+    /// The services registered on this plugin, creating the store on first use.
+    fn services_mut(&mut self) -> Result<&mut JobtapServices> {
+        // SAFETY: the pointer is a live plugin, the key is only ever used with this type,
+        // and `&mut self` rules out concurrent access through this wrapper. The borrow is not
+        // held across a call into Flux.
+        let ptr = unsafe {
+            aux_get_or_create::<flux_plugin_t, JobtapServices>(
+                self.plugin.as_mut_ptr(),
+                SERVICES_AUX_KEY,
+                flux_plugin_aux_get,
+                flux_plugin_aux_set,
+            )?
+        };
+        Ok(unsafe { &mut *ptr })
     }
 
     pub fn reprioritize_all(&self) -> Result<()> {
@@ -202,11 +261,10 @@ impl<State: PossiblyDroppablePtr<flux_plugin_t>> JobtapPlugin<State> {
             )
         };
         if rc == -1 {
+            // Capture errno before dropping user data, whose Drop impl may clobber errno
+            let err = std::io::Error::last_os_error();
             let _ = unsafe { Box::from_raw(raw_data_ptr as *mut AuxThinPtrWrapper) };
-            Err(FluxError::System(
-                "flux_jobtap_job_aux_set",
-                std::io::Error::last_os_error(),
-            ))
+            Err(FluxError::System("flux_jobtap_job_aux_set", err))
         } else {
             Ok(())
         }
@@ -412,7 +470,6 @@ unsafe impl<'a> BorrowFluxPtr for BorrowedJobtapPlugin<'a> {
     unsafe fn borrow_raw(ptr: *mut Self::CType, args: Self::FromRawArgs) -> Result<Self> {
         Ok(Self {
             plugin: unsafe { Plugin::borrow_raw(ptr, args)? },
-            _cb_boxes: IndexMap::new(),
         })
     }
 }
@@ -424,7 +481,6 @@ unsafe impl FromFluxPtr for OwnedJobtapPlugin {
     unsafe fn from_raw(ptr: *mut Self::CType, args: Self::FromRawArgs) -> Result<Self> {
         Ok(Self {
             plugin: unsafe { Plugin::from_raw(ptr, args)? },
-            _cb_boxes: IndexMap::new(),
         })
     }
 }

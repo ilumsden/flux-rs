@@ -8,4 +8,5 @@ publish = false
 flux-core = { path = "../../" }
 clap = { version = "4.5", features = ["derive"] }
 anyhow = "1"
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }

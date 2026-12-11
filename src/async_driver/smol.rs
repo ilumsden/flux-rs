@@ -1,257 +1,463 @@
-use std::sync::Arc;
-use std::thread::JoinHandle;
-use std::time::Duration;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::{Rc, Weak};
+use std::sync::{Arc, Weak as SyncWeak};
+use std::time::{Duration, Instant};
 
-use async_io::Async;
-use parking_lot::ReentrantMutex;
-use smol::channel::{Receiver, Sender, bounded};
-use smol::future;
-use smol::{Executor, Task, Timer};
+use smol::{Executor, LocalExecutor, Task};
 
 use crate::async_driver::base::{
-    AsyncDriver, AsyncWaitableDriver, WaitResult, get_default_reactor_sleep_duration,
-    get_poll_fd_for_async, process_readable_event_for_async,
+    AsyncDriver, get_default_reactor_sleep_duration, process_readable_event_for_async,
+    validate_reactor_sleep_duration,
 };
+use crate::async_driver::handler::{self, AsyncHandler, LocalSpawner, StreamSender};
+use crate::async_driver::{AsyncHandlerDriver, ShutdownToken};
 use crate::error::{FluxError, Result};
 use crate::handle::OwnedFluxHandle;
-use crate::reactor::FluxReactorThread;
+use crate::msg::{MessageMatch, MessageRolemask};
+use crate::request::OwnedRequest;
 
+/// Smol-compatible cancellation signal using channel closure as a broadcast.
+///
+/// The channel never carries messages; closing it wakes all current and future
+/// receivers without requiring a runtime or background thread.
+#[derive(Clone, Debug)]
+pub struct SmolShutdownToken {
+    sender: async_channel::Sender<()>,
+    receiver: async_channel::Receiver<()>,
+}
+
+impl SmolShutdownToken {
+    pub fn new() -> Self {
+        let (sender, receiver) = async_channel::bounded(1);
+        Self { sender, receiver }
+    }
+}
+
+impl Default for SmolShutdownToken {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShutdownToken for SmolShutdownToken {
+    fn cancel(&self) {
+        self.sender.close();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.sender.is_closed()
+    }
+
+    async fn cancelled(&self) {
+        let _ = self.receiver.recv().await;
+    }
+}
+
+struct SmolSpawner {
+    executor: Weak<LocalExecutor<'static>>,
+    worker: Option<SyncWeak<Executor<'static>>>,
+}
+
+impl LocalSpawner for SmolSpawner {
+    fn spawn_local(&self, future: Pin<Box<dyn Future<Output = ()> + 'static>>) {
+        if let Some(executor) = self.executor.upgrade() {
+            executor.spawn(future).detach();
+        }
+    }
+
+    fn spawn_worker(&self, future: Pin<Box<dyn Future<Output = ()> + Send + 'static>>) {
+        match &self.worker {
+            Some(worker) => {
+                if let Some(executor) = worker.upgrade() {
+                    executor.spawn(future).detach();
+                }
+            }
+            None => self.spawn_local(future),
+        }
+    }
+}
+
+/// A thread-affine driver with an exclusively owned Smol local executor.
+///
+/// `start` prepares the driver; `poll`, `wait` and `run` execute Flux and local
+/// tasks on the calling thread. The executor is not exposed, so its private
+/// runner queue cannot strand tasks during nested driving. This driver does not
+/// use async-io or spawn threads. User tasks using Smol's `Async`, `Timer`, or
+/// global executor may independently start helper threads.
+///
+/// By default handler workers run cooperatively on the local executor. With
+/// [`Self::with_worker_executor`], they instead run on the supplied executor,
+/// which the caller must drive independently (for example on a thread pool).
+/// Neither mode provides a blocking scheduler. All async workers must yield
+/// rather than block their executor threads.
+///
+/// After shutdown or an error, pending local tasks are cancelled and dropped,
+/// not drained. Worker cancellation is cooperative: the external executor must
+/// continue running to observe it, and a worker that blocks or never yields may
+/// outlive the driver. Handler guards remain caller-owned and should be
+/// unregistered before releasing the Flux handle. The idle wait checks for externally woken tasks and
+/// cancellation at least every millisecond (subject to OS scheduling). Idle
+/// polling sleeps at least 100 microseconds even for shorter tick intervals.
 pub struct SmolDriver {
-    pub(crate) handle: Option<Arc<ReentrantMutex<OwnedFluxHandle>>>,
-    pub(crate) reactor_sleep_duration: Duration,
-    executor: Arc<Executor<'static>>,
-    owns_executor: bool,
-    pub(crate) task_handle: Option<Task<Result<()>>>,
-    owned_runner: Option<(JoinHandle<()>, Sender<()>)>,
-    shutdown_tx: Sender<()>,
-    shutdown_rx: Option<Receiver<()>>,
+    executor: Option<Rc<LocalExecutor<'static>>>,
+    worker: Option<Arc<Executor<'static>>>,
+    handle: Option<Rc<OwnedFluxHandle>>,
+    shutdown: SmolShutdownToken,
+    reactor_sleep_duration: Duration,
+    started: bool,
+    running: bool,
+    initialized_reactor: bool,
+    pub(crate) fd: Option<i32>,
+    next_tick: Option<Instant>,
 }
 
 impl SmolDriver {
-    pub fn new(handle: Arc<ReentrantMutex<OwnedFluxHandle>>) -> Self {
-        let (shutdown_tx, shutdown_rx) = bounded::<()>(1);
-        Self {
-            handle: Some(handle),
-            reactor_sleep_duration: get_default_reactor_sleep_duration("smol"),
-            executor: Arc::new(Executor::new()),
-            owns_executor: true,
-            task_handle: None,
-            owned_runner: None,
-            shutdown_tx,
-            shutdown_rx: Some(shutdown_rx),
-        }
+    pub fn new(executor: LocalExecutor<'static>) -> Self {
+        Self::with_sleep_duration(executor, get_default_reactor_sleep_duration("smol"))
     }
 
-    pub fn with_sleep_duration(
-        handle: Arc<ReentrantMutex<OwnedFluxHandle>>,
+    /// Use a caller-driven executor for Send handler futures. The driver does
+    /// not drive this executor or create worker threads. Keep it running during
+    /// operation and cancellation; dropping or stopping the driver cannot force
+    /// a currently running worker to stop.
+    pub fn with_worker_executor(
+        executor: LocalExecutor<'static>,
+        worker: Arc<Executor<'static>>,
+    ) -> Self {
+        Self::with_worker_executor_and_sleep_duration(
+            executor,
+            worker,
+            get_default_reactor_sleep_duration("smol"),
+        )
+    }
+
+    /// Use a caller-driven worker executor and an explicit reactor polling interval.
+    /// The interval is validated when the driver starts.
+    pub fn with_worker_executor_and_sleep_duration(
+        executor: LocalExecutor<'static>,
+        worker: Arc<Executor<'static>>,
         sleep_duration: Duration,
     ) -> Self {
-        let (shutdown_tx, shutdown_rx) = bounded::<()>(1);
+        let mut driver = Self::with_sleep_duration(executor, sleep_duration);
+        driver.worker = Some(worker);
+        driver
+    }
+
+    pub fn with_sleep_duration(executor: LocalExecutor<'static>, sleep_duration: Duration) -> Self {
         Self {
-            handle: Some(handle),
+            executor: Some(Rc::new(executor)),
+            worker: None,
+            handle: None,
+            shutdown: SmolShutdownToken::new(),
             reactor_sleep_duration: sleep_duration,
-            executor: Arc::new(Executor::new()),
-            owns_executor: true,
-            task_handle: None,
-            owned_runner: None,
-            shutdown_tx,
-            shutdown_rx: Some(shutdown_rx),
+            started: false,
+            running: false,
+            initialized_reactor: false,
+            fd: None,
+            next_tick: None,
         }
     }
 
-    pub fn with_executor(
-        handle: Arc<ReentrantMutex<OwnedFluxHandle>>,
-        executor: Arc<Executor<'static>>,
-    ) -> Self {
-        let (shutdown_tx, shutdown_rx) = bounded::<()>(1);
-        Self {
-            handle: Some(handle),
-            reactor_sleep_duration: get_default_reactor_sleep_duration("smol"),
-            executor,
-            owns_executor: false,
-            task_handle: None,
-            owned_runner: None,
-            shutdown_tx,
-            shutdown_rx: Some(shutdown_rx),
-        }
+    pub fn handle(&self) -> Option<Rc<OwnedFluxHandle>> {
+        self.handle.clone()
     }
 
-    pub fn with_executor_and_sleep_duration(
-        handle: Arc<ReentrantMutex<OwnedFluxHandle>>,
-        executor: Arc<Executor<'static>>,
-        sleep_duration: Duration,
-    ) -> Self {
-        let (shutdown_tx, shutdown_rx) = bounded::<()>(1);
-        Self {
-            handle: Some(handle),
-            reactor_sleep_duration: sleep_duration,
-            executor,
-            owns_executor: false,
-            task_handle: None,
-            owned_runner: None,
-            shutdown_tx,
-            shutdown_rx: Some(shutdown_rx),
+    /// Queue a local future. After shutdown the future is immediately dropped;
+    /// use `Task::fallible` when awaiting a task that may be cancelled.
+    pub fn spawn_local<T: 'static>(&self, future: impl Future<Output = T> + 'static) -> Task<T> {
+        if !self.shutdown.is_cancelled()
+            && let Some(executor) = &self.executor
+        {
+            return executor.spawn(future);
         }
+        let executor = LocalExecutor::new();
+        let task = executor.spawn(future);
+        drop(executor);
+        task
     }
 
-    pub fn get_shutdown_channel(&self) -> Sender<()> {
-        self.shutdown_tx.clone()
+    fn handler_parts(&self) -> Result<(&OwnedFluxHandle, Rc<dyn LocalSpawner>)> {
+        if self.shutdown.is_cancelled() {
+            return Err(FluxError::Logic("SmolDriver has been cancelled".into()));
+        }
+        let handle = self.handle.as_deref().ok_or_else(|| {
+            FluxError::Logic("SmolDriver must be initialized before registering handlers".into())
+        })?;
+        let executor = self
+            .executor
+            .as_ref()
+            .ok_or_else(|| FluxError::Logic("SmolDriver local executor has stopped".into()))?;
+        Ok((
+            handle,
+            Rc::new(SmolSpawner {
+                executor: Rc::downgrade(executor),
+                worker: self.worker.as_ref().map(Arc::downgrade),
+            }),
+        ))
+    }
+}
+
+impl AsyncHandlerDriver for SmolDriver {
+    /// Register a one-shot handler. The worker runs cooperatively on the local
+    /// executor by default, or on the caller-provided worker executor.
+    fn spawn<D, Decode, Work, Fut>(
+        &self,
+        matcher: MessageMatch,
+        rolemask: MessageRolemask,
+        decode: Decode,
+        work: Work,
+    ) -> Result<AsyncHandler>
+    where
+        D: Send + 'static,
+        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Work: Fn(D) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Option<Vec<u8>>>> + Send + 'static,
+    {
+        let (handle, spawner) = self.handler_parts()?;
+        handler::register_oneshot(
+            handle,
+            matcher,
+            rolemask,
+            spawner,
+            self.shutdown.clone(),
+            decode,
+            work,
+        )
     }
 
-    pub(crate) async fn driver_with_reactor_fd(
-        handle: Arc<ReentrantMutex<OwnedFluxHandle>>,
-        started: Option<Sender<()>>,
-        reactor_sleep_time: Duration,
-        shutdown_rx: Receiver<()>,
-    ) -> Result<()> {
-        let fd = get_poll_fd_for_async(handle.clone())?;
-        let async_fd = Async::new(fd)?;
+    /// Register a bounded streaming handler. Workers must yield rather than block.
+    fn spawn_stream<D, Decode, Work, Fut>(
+        &self,
+        matcher: MessageMatch,
+        rolemask: MessageRolemask,
+        capacity: usize,
+        decode: Decode,
+        work: Work,
+    ) -> Result<AsyncHandler>
+    where
+        D: Send + 'static,
+        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Work: Fn(D, StreamSender) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<()>> + Send + 'static,
+    {
+        let (handle, spawner) = self.handler_parts()?;
+        handler::register_streaming(
+            handle,
+            matcher,
+            rolemask,
+            spawner,
+            self.shutdown.clone(),
+            capacity,
+            decode,
+            work,
+        )
+    }
 
-        // Drain any pre-existing events before awaiting I/O readiness
-        process_readable_event_for_async(handle.clone(), false)?;
+    /// Blocking handlers are unavailable: this driver has no blocking worker
+    /// scheduler and never creates one. The callback is not registered or run.
+    fn spawn_blocking<D, Decode, Work>(
+        &self,
+        _matcher: MessageMatch,
+        _rolemask: MessageRolemask,
+        _decode: Decode,
+        _work: Work,
+    ) -> Result<AsyncHandler>
+    where
+        D: Send + 'static,
+        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Work: Fn(D) -> Result<Option<Vec<u8>>> + Send + Sync + 'static,
+    {
+        Err(FluxError::Logic(
+            "SmolDriver does not support blocking handlers: no blocking scheduler is available"
+                .into(),
+        ))
+    }
 
-        if let Some(started) = started {
-            // Best-effort: if the receiver already gave up (e.g. spawn()
-            // timed out waiting), there's nothing more to do here.
-            let _ = started.try_send(());
+    /// Blocking stream handlers are unavailable for the same reason as
+    /// [`Self::spawn_blocking`]. The callback is not registered or run.
+    fn spawn_blocking_stream<D, Decode, Work>(
+        &self,
+        _matcher: MessageMatch,
+        _rolemask: MessageRolemask,
+        _capacity: usize,
+        _decode: Decode,
+        _work: Work,
+    ) -> Result<AsyncHandler>
+    where
+        D: Send + 'static,
+        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Work: Fn(D, StreamSender) -> Result<()> + Send + Sync + 'static,
+    {
+        Err(FluxError::Logic(
+            "SmolDriver does not support blocking handlers: no blocking scheduler is available"
+                .into(),
+        ))
+    }
+}
+
+impl SmolDriver {
+    /// Perform one nonblocking Flux check and run at most one local task.
+    pub fn poll(&mut self) -> Result<()> {
+        self.poll_once().map(|_| ())
+    }
+
+    fn finish(&mut self) {
+        self.running = false;
+        self.shutdown.cancel();
+        // LocalExecutor's Drop cancels every active runnable and drains its
+        // queue synchronously. No external executor handle can retain it.
+        self.executor.take();
+    }
+
+    fn poll_once(&mut self) -> Result<bool> {
+        if !self.running {
+            if self.shutdown.is_cancelled() {
+                self.finish();
+            }
+            return Ok(false);
         }
+        if self.shutdown.is_cancelled() {
+            self.finish();
+            return Ok(false);
+        }
+        let result = self.poll_flux();
+        if let Err(error) = result {
+            self.finish();
+            return Err(error);
+        }
+        if self.shutdown.is_cancelled() {
+            self.finish();
+            return Ok(false);
+        }
+        let ran = self.executor.as_ref().expect("running executor").try_tick();
+        if self.shutdown.is_cancelled() {
+            self.finish();
+        }
+        Ok(ran)
+    }
 
-        loop {
-            // Wait until either the pollfd is readable or enough time
-            // has passed and then run the reactor
-            let await_branch = future::or(
-                future::or(
-                    async {
-                        async_fd.readable().await?;
-                        Ok::<_, std::io::Error>(WaitResult::FdReadable)
-                    },
-                    async {
-                        Timer::after(reactor_sleep_time).await;
-                        Ok::<_, std::io::Error>(WaitResult::Timeout)
-                    },
-                ),
-                async {
-                    let _ = shutdown_rx.recv().await;
-                    Ok::<_, std::io::Error>(WaitResult::Shutdown)
-                },
-            )
-            .await?;
-
-            if matches!(await_branch, WaitResult::Shutdown) {
+    fn poll_flux(&mut self) -> Result<()> {
+        let handle = self.handle.as_ref().expect("initialized handle");
+        if !self.initialized_reactor {
+            process_readable_event_for_async(handle, false)?;
+            self.initialized_reactor = true;
+            if self.shutdown.is_cancelled() {
                 return Ok(());
             }
-
-            process_readable_event_for_async(
-                handle.clone(),
-                matches!(await_branch, WaitResult::FdReadable),
-            )?;
         }
-    }
-
-    pub fn get_executor(&self) -> &Executor<'static> {
-        &self.executor
-    }
-}
-
-impl TryFrom<Arc<ReentrantMutex<OwnedFluxHandle>>> for SmolDriver {
-    type Error = FluxError;
-
-    fn try_from(value: Arc<ReentrantMutex<OwnedFluxHandle>>) -> Result<Self> {
-        Ok(SmolDriver::new(value))
-    }
-}
-
-impl TryFrom<FluxReactorThread> for SmolDriver {
-    type Error = FluxError;
-
-    fn try_from(_: FluxReactorThread) -> Result<Self> {
-        Err(FluxError::Logic(String::from(
-            "Cannot create a SmolDriver with a FluxReactorThread. Use Arc<ReentrantMutex<FluxHandle>> instead.",
-        )))
+        let mut pfd = libc::pollfd {
+            fd: self.fd.expect("running driver has a descriptor"),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: pfd points to one valid pollfd, and timeout zero does not block.
+        let rc = unsafe { libc::poll(&mut pfd, 1, 0) };
+        if rc < 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error.into());
+            }
+        }
+        if pfd.revents & libc::POLLNVAL != 0 {
+            return Err(FluxError::Logic("invalid Flux poll descriptor".into()));
+        }
+        let readable = pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP) != 0;
+        let now = Instant::now();
+        let timed_out = self.next_tick.is_some_and(|deadline| now >= deadline);
+        if readable || timed_out {
+            process_readable_event_for_async(handle, readable && !timed_out)?;
+        }
+        if timed_out {
+            self.next_tick = now.checked_add(self.reactor_sleep_duration);
+        }
+        Ok(())
     }
 }
 
 impl AsyncDriver for SmolDriver {
-    fn spawn(&mut self) -> Result<()> {
-        let flux_handle = self.handle.take().ok_or(FluxError::Logic(String::from(
-            "Cannot spawn a driver for smol when there is no underlying FluxHandle object",
-        )))?;
+    type Shutdown = SmolShutdownToken;
 
-        // Signaled once the driver task has been polled for the first time
-        // and has completed its pre-drain - only used when we're about to
-        // spin up a fresh thread, since that's the only case where a
-        // "hasn't started yet" race is possible.
-        let (started_tx, started_rx) = bounded::<()>(1);
-        let started_tx = self.owns_executor.then_some(started_tx);
-        let sleep_duration = self.reactor_sleep_duration;
+    fn shutdown_token(&self) -> Self::Shutdown {
+        self.shutdown.clone()
+    }
 
-        let shutdown_rx = self.shutdown_rx.take().ok_or(FluxError::Logic(
-            "Cannot spawn the same SmolDriver multiple times".to_string(),
-        ))?;
-
-        let task = self.executor.spawn(async move {
-            Self::driver_with_reactor_fd(flux_handle, started_tx, sleep_duration, shutdown_rx).await
-        });
-        self.task_handle = Some(task);
-
-        if self.owns_executor && self.owned_runner.is_none() {
-            let executor = self.executor.clone();
-            let (stop_tx, stop_rx): (Sender<()>, Receiver<()>) = bounded(1);
-            let thread = std::thread::Builder::new()
-                .name("smol-driver".into())
-                .spawn(move || {
-                    smol::block_on(executor.run(async {
-                        let _ = stop_rx.recv().await;
-                    }));
-                })
-                .map_err(|e| {
-                    FluxError::Logic(format!("Failed to spawn smol driver thread: {e}"))
-                })?;
-
-            // Block until the driver task has actually been polled once,
-            // closing the race where a very-fast-completing future finishes
-            // before the new background thread has even started ticking
-            // the executor.
-            started_rx.recv_blocking().map_err(|_| {
-                FluxError::Logic(String::from(
-                    "smol driver thread exited before completing startup",
-                ))
-            })?;
-
-            self.owned_runner = Some((thread, stop_tx));
+    fn initialize(&mut self, handle: OwnedFluxHandle) -> Result<()> {
+        if self.started || self.handle.is_some() {
+            return Err(FluxError::Logic("SmolDriver is already initialized".into()));
         }
+        self.handle = Some(Rc::new(handle));
+        Ok(())
+    }
 
+    fn start(&mut self) -> Result<()> {
+        if self.started {
+            return Err(FluxError::Logic("SmolDriver has already started".into()));
+        }
+        if self.shutdown.is_cancelled() {
+            self.finish();
+            return Err(FluxError::Logic("SmolDriver has been cancelled".into()));
+        }
+        validate_reactor_sleep_duration(self.reactor_sleep_duration)?;
+        let next_tick = Instant::now()
+            .checked_add(self.reactor_sleep_duration)
+            .ok_or_else(|| FluxError::Logic("invalid Smol reactor sleep duration".into()))?;
+        let handle = self.handle.as_ref().ok_or_else(|| {
+            FluxError::Logic("SmolDriver must be initialized before start".into())
+        })?;
+        let fd = match handle.get_pollfd() {
+            Ok(fd) => fd,
+            Err(error) => {
+                self.finish();
+                return Err(error);
+            }
+        };
+        self.fd = Some(fd);
+        self.next_tick = Some(next_tick);
+        self.started = true;
+        self.running = true;
         Ok(())
     }
 
     fn stop(&mut self) -> Result<()> {
-        let _ = self.shutdown_tx.try_send(());
-
-        if let Some(handle) = self.task_handle.take() {
-            drop(handle);
-        }
-        if let Some((thread, tx)) = self.owned_runner.take() {
-            let _ = tx.try_send(());
-            let _ = thread.join();
-        }
+        self.shutdown.cancel();
         Ok(())
     }
-}
 
-impl AsyncWaitableDriver for SmolDriver {
-    #[allow(clippy::manual_async_fn)]
-    fn wait(&mut self) -> impl std::future::Future<Output = Result<()>> + Send {
-        async {
-            let Some(task) = self.task_handle.take() else {
-                return Ok(());
-            };
-            task.await
+    fn is_running(&self) -> bool {
+        self.running
+    }
+
+    fn wait(&mut self) -> Result<()> {
+        if !self.started && self.shutdown.is_cancelled() {
+            self.finish();
         }
+        while self.running {
+            let mut ran = false;
+            for _ in 0..64 {
+                let did_run = self.poll_once()?;
+                ran |= did_run;
+                if !self.running || !did_run {
+                    break;
+                }
+            }
+            if self.running && !ran {
+                std::thread::sleep(
+                    self.reactor_sleep_duration
+                        .clamp(Duration::from_micros(100), Duration::from_millis(1)),
+                );
+            } else if self.running {
+                // A permanently self-waking task must not monopolize a core.
+                // Sleeping only after a batch preserves normal task throughput.
+                std::thread::sleep(Duration::from_micros(100));
+            }
+        }
+        Ok(())
     }
 }
 
 impl Drop for SmolDriver {
     fn drop(&mut self) {
-        let _ = self.stop();
+        self.finish();
     }
 }

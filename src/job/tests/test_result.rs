@@ -12,7 +12,8 @@ use crate::job::result::{JobResult, JobResultCode};
 
 /// Create a JobResult wrapping a dummy empty wait_all future.
 fn make_dummy_result() -> JobResult {
-    let future = create_wait_all_future::<Owned<flux_future_t>>(HashMap::new())
+    // The empty collective has no child aliases to outlive it.
+    let future = unsafe { create_wait_all_future::<Owned<flux_future_t>>(HashMap::new()) }
         .expect("Failed to create dummy wait_all future");
     JobResult::from(future)
 }

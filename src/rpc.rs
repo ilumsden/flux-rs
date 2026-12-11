@@ -152,13 +152,15 @@ impl<'a, FhState: PossiblyDroppablePtr<flux_t>> Rpc<'a, FhState> {
             }
         }
         if buf.is_null() {
-            // This branch is included for completeness, but realistically
-            // it should never be reachable because flux_rpc_get_raw errors
-            // when there is no payload
+            // Defensive: treat a NULL buffer as "no payload" rather than building a slice from it
             mark_branch_as_unlikely();
             Ok(None)
         } else {
-            Ok(Some(unsafe { CStr::from_ptr(buf as *const _).to_bytes() }))
+            // The payload is arbitrary binary data and is not necessarily NUL-terminated,
+            // so the length reported by Flux must be used instead of scanning for a NUL byte.
+            Ok(Some(unsafe {
+                std::slice::from_raw_parts(buf as *const u8, len)
+            }))
         }
     }
 
@@ -192,7 +194,6 @@ impl<'a, FhState: PossiblyDroppablePtr<flux_t>> Rpc<'a, FhState> {
         if raw_payload.last() == Some(&0) {
             raw_payload = &raw_payload[..raw_payload.len() - 1];
         }
-        println!("Raw payload is {:?}", raw_payload);
         Ok(serde_json::from_slice(raw_payload)?)
     }
 

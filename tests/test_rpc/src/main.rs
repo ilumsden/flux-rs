@@ -18,14 +18,48 @@ struct Args {
     hello_world_name: String,
     module_name: String,
     expected_service_name: String,
+
+    #[arg(long, default_value_t = false)]
+    tokio_driver: bool,
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
     let handle = FluxHandle::new_from_str_uri("", HandleFlags::NONE)?;
 
-    // for target_name in [&args.module_name, &args.expected_service_name] {
-    for target_name in [&args.module_name] {
+    if args.tokio_driver {
+        let payload = b"tokio-integration";
+        let topic = format!("{}.async_echo", args.module_name);
+        let rpc = handle.send_rpc(&topic, payload, RpcNodeId::Rank(0), RpcFlags::NONE)?;
+        if rpc.get_raw()? != Some(payload.as_slice()) {
+            bail!("Unexpected Tokio async echo response");
+        }
+
+        let topic = format!("{}.async_stream", args.module_name);
+        let non_streaming = handle.send_rpc(&topic, payload, RpcNodeId::Rank(0), RpcFlags::NONE)?;
+        match non_streaming.get_raw() {
+            Err(error) if error.to_errno() == libc::EPROTO => {}
+            other => bail!("Expected EPROTO for non-streaming request, got {other:?}"),
+        }
+        let mut rpc = handle.send_rpc(&topic, payload, RpcNodeId::Rank(0), RpcFlags::STREAMING)?;
+        for expected in [
+            b"tokio-integration-first".as_slice(),
+            b"tokio-integration-second".as_slice(),
+        ] {
+            if rpc.get_raw()? != Some(expected) {
+                bail!("Unexpected Tokio async stream response");
+            }
+            rpc.reset()?;
+        }
+        if !matches!(rpc.get_raw(), Err(FluxError::EndOfStreamRpc)) {
+            bail!("Tokio async stream did not end with ENODATA");
+        }
+        println!("Tokio async echo and streaming responses verified");
+        return Ok(());
+    }
+
+    {
+        let target_name = &args.module_name;
         let info_rpc_topic = format!("{}.info", target_name);
 
         println!("Sending RPC to '{info_rpc_topic}' target");
@@ -37,7 +71,7 @@ fn main() -> Result<()> {
         println!("Getting service name from RPC");
         match rpc_handle.get_string()? {
             Some(val) => {
-                if val == &args.module_name {
+                if val == args.module_name.as_str() {
                     println!("Got expected service name from broker module!");
                 } else {
                     bail!("Got incorrect service name from broker module!");
@@ -66,7 +100,7 @@ fn main() -> Result<()> {
             println!("Getting service name from RPC");
             match rpc_handle.get_string()? {
                 Some(val) => {
-                    if val == &args.module_name {
+                    if val == args.module_name.as_str() {
                         println!("Got expected service name from broker module!");
                     } else {
                         bail!("Got incorrect service name from broker module!");

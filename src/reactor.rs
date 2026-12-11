@@ -1,14 +1,18 @@
+use std::os::fd::AsRawFd;
+use std::os::unix::net::UnixStream;
+use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 
 use bitflags::bitflags;
 use errno::{Errno, set_errno};
 use flux_sys::core::{
-    FLUX_REACTOR_NOWAIT, FLUX_REACTOR_ONCE, flux_reactor_create, flux_reactor_destroy,
-    flux_reactor_incref, flux_reactor_now, flux_reactor_now_update, flux_reactor_run,
-    flux_reactor_stop, flux_reactor_stop_error, flux_reactor_t, flux_reactor_time,
+    FLUX_POLLIN, FLUX_REACTOR_NOWAIT, FLUX_REACTOR_ONCE, flux_fd_watcher_create,
+    flux_reactor_create, flux_reactor_destroy, flux_reactor_incref, flux_reactor_now,
+    flux_reactor_now_update, flux_reactor_run, flux_reactor_stop, flux_reactor_stop_error,
+    flux_reactor_t, flux_reactor_time, flux_watcher_destroy, flux_watcher_start, flux_watcher_t,
 };
 
-use crate::error::{Result, flux_try};
+use crate::error::{FluxError, Result, flux_try};
 use crate::flux_ptr_management::{
     AsFluxPtr, BorrowFluxPtr, Borrowed, FluxPtr, FromFluxPtr, IntoFluxPtr, Owned,
     PossiblyDroppablePtr, define_as_flux_ptr_body, define_into_flux_ptr_body,
@@ -30,8 +34,6 @@ pub struct Reactor<State: PossiblyDroppablePtr<flux_reactor_t> = Owned<flux_reac
 
 pub type OwnedReactor = Reactor<Owned<flux_reactor_t>>;
 pub type BorrowedReactor<'a> = Reactor<Borrowed<'a, flux_reactor_t>>;
-
-unsafe impl<State: PossiblyDroppablePtr<flux_reactor_t>> Send for Reactor<State> {}
 
 impl OwnedReactor {
     pub fn new() -> Result<Self> {
@@ -139,47 +141,148 @@ unsafe impl IntoFluxPtr for OwnedReactor {
     define_into_flux_ptr_body!(c_reactor);
 }
 
-/// A struct for launching a progress thread for the Flux reactor.
+/// A worker that creates and drives its own thread-confined Flux reactor.
 ///
-/// This struct allows for Rust async runtimes to satisfy AsyncFluxFuture without
-/// requiring them to be wired up with the underlying `epoll` file descriptor from
-/// the reactor. For more async runtime-native integration, see FluxAsyncDriver.
+/// This cannot drive an existing reactor or futures attached to one. Use
+/// [`Self::spawn_with`] to set up work on the worker's reactor. Closing the
+/// control socket wakes its fd watcher, which stops the reactor on the worker.
+#[derive(Default)]
 pub struct FluxReactorThread {
-    /// A pointer to the Flux reactor.
-    reactor: OwnedReactor,
-    /// A handle to the spawned reactor thread.
-    handle: Option<JoinHandle<Result<()>>>,
+    worker: Option<ReactorWorker>,
+    _not_sync: std::marker::PhantomData<std::cell::Cell<()>>,
 }
 
-unsafe impl Send for FluxReactorThread {}
-unsafe impl Sync for FluxReactorThread {}
+struct ReactorWorker {
+    control: UnixStream,
+    handle: JoinHandle<Result<()>>,
+}
+
+// The watcher and its reactor are only ever accessed by the worker thread.
+unsafe extern "C" fn stop_on_control_event(
+    reactor: *mut flux_reactor_t,
+    _watcher: *mut flux_watcher_t,
+    _revents: libc::c_int,
+    _arg: *mut libc::c_void,
+) {
+    unsafe { flux_reactor_stop(reactor) };
+}
+
+struct WorkerWatcher(*mut flux_watcher_t);
+
+impl Drop for WorkerWatcher {
+    fn drop(&mut self) {
+        unsafe { flux_watcher_destroy(self.0) };
+    }
+}
+
+fn join_worker(handle: JoinHandle<Result<()>>) -> Result<()> {
+    handle
+        .join()
+        .map_err(|_| FluxError::Logic("Flux reactor worker thread panicked".to_string()))?
+}
 
 impl FluxReactorThread {
-    pub fn new(reactor: OwnedReactor) -> Self {
-        Self {
-            reactor,
-            handle: None,
-        }
+    pub fn new() -> Self {
+        Self::default()
     }
 
-    /// Spawns a background thread to drive the Flux reactor.
+    /// Spawn an otherwise empty reactor worker.
     pub fn spawn(&mut self) -> Result<()> {
-        let mut reactor_copy = Reactor {
-            c_reactor: FluxPtr::create_borrowed(self.reactor.c_reactor.as_mut_ptr())?,
-        };
-        // This thread simply calls `flux_reactor_run` to run indefinitely.
-        // If using an async runtime, this thread will ensure the callbacks registered
-        // on flux_future_t objects by AsyncFluxFuture will fire.
-        let handle = thread::spawn(move || reactor_copy.run(ReactorFlags::NONE));
-        self.handle = Some(handle);
+        self.spawn_with(|_| Ok(()))
+    }
+
+    /// Create and configure the reactor on the worker, then run it.
+    ///
+    /// `setup` runs on the worker and must create all Flux objects there. Its
+    /// return value stays alive until the reactor stops and is dropped on the
+    /// worker before the reactor. Startup errors are returned to the caller.
+    /// The shared reference prevents replacing the reactor after the shutdown
+    /// watcher has been registered.
+    ///
+    /// ```compile_fail
+    /// use flux_core::reactor::{FluxReactorThread, Reactor};
+    /// let mut worker = FluxReactorThread::new();
+    /// worker.spawn_with(|reactor| {
+    ///     *reactor = Reactor::new()?;
+    ///     Ok(())
+    /// }).unwrap();
+    /// ```
+    pub fn spawn_with<F, T>(&mut self, setup: F) -> Result<()>
+    where
+        F: FnOnce(&OwnedReactor) -> Result<T> + Send + 'static,
+        T: 'static,
+    {
+        if self.worker.is_some() {
+            return Err(FluxError::Logic(
+                "Flux reactor worker already started".to_string(),
+            ));
+        }
+
+        let (control, worker_socket) = UnixStream::pair()?;
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let handle = thread::Builder::new().spawn(move || {
+            let initialized = (|| {
+                let reactor = OwnedReactor::new()?;
+                let watcher = WorkerWatcher(flux_try!(flux_fd_watcher_create(
+                    reactor.c_reactor.as_mut_ptr(),
+                    worker_socket.as_raw_fd(),
+                    FLUX_POLLIN as _,
+                    Some(stop_on_control_event),
+                    std::ptr::null_mut()
+                ))?);
+                unsafe { flux_watcher_start(watcher.0) };
+                let state = setup(&reactor)?;
+                Ok((reactor, watcher, state))
+            })();
+            match initialized {
+                Ok((mut reactor, watcher, state)) => {
+                    // If the caller vanished, dropping the socket wakes or avoids
+                    // starting the worker rather than leaving it running forever.
+                    if ready_tx.send(Ok(())).is_err() {
+                        return Ok(());
+                    }
+                    let result = reactor.run(ReactorFlags::NONE);
+                    drop(state);
+                    drop(watcher);
+                    result
+                }
+                Err(error) => {
+                    let _ = ready_tx.send(Err(error));
+                    Ok(())
+                }
+            }
+        })?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => self.worker = Some(ReactorWorker { control, handle }),
+            Ok(Err(error)) => {
+                join_worker(handle)?;
+                return Err(error);
+            }
+            Err(_) => {
+                join_worker(handle)?;
+                return Err(FluxError::Logic(
+                    "Flux reactor worker exited during startup".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 
-    /// Stops the reactor and joins the background thread.
+    /// Wake the worker, stop its reactor on the worker thread, and join it.
+    /// A stopped worker can be spawned again with a new reactor. If called on
+    /// the worker itself, this signals shutdown and detaches the worker rather
+    /// than joining it; an error is returned because its result is unavailable.
     pub fn stop(&mut self) -> Result<()> {
-        self.reactor.stop(None)?;
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join().expect("Reactor thread panicked");
+        if let Some(ReactorWorker { control, handle }) = self.worker.take() {
+            drop(control);
+            if handle.thread().id() == thread::current().id() {
+                drop(handle);
+                return Err(FluxError::Logic(
+                    "Flux reactor worker cannot join itself; shutdown was requested".to_string(),
+                ));
+            }
+            join_worker(handle)?;
         }
         Ok(())
     }

@@ -12,12 +12,14 @@ use crate::tests::common::with_handle;
 // =========================================================================
 
 fn make_wait_all() -> FluxFuture {
-    create_wait_all_future::<Owned<flux_future_t>>(HashMap::new())
+    // No child futures or aliases exist in this empty collective.
+    unsafe { create_wait_all_future::<Owned<flux_future_t>>(HashMap::new()) }
         .expect("Failed to create empty wait_all future")
 }
 
 fn make_wait_any() -> FluxFuture {
-    create_wait_any_future::<Owned<flux_future_t>>(HashMap::new())
+    // No child futures or aliases exist in this empty collective.
+    unsafe { create_wait_any_future::<Owned<flux_future_t>>(HashMap::new()) }
         .expect("Failed to create empty wait_any future")
 }
 
@@ -146,10 +148,9 @@ fn multiple_constructions_do_not_panic() {
 
 #[cfg(feature = "tokio")]
 mod tokio_tests {
-    use std::sync::Arc;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::time::Duration;
-
-    use parking_lot::ReentrantMutex;
 
     use super::*;
     use crate::async_driver::AsyncDriver;
@@ -157,11 +158,45 @@ mod tokio_tests {
     use crate::future::BorrowedFluxFuture;
     use crate::handle::{FluxHandle, HandleFlags};
 
-    fn open_shared_handle() -> Arc<ReentrantMutex<FluxHandle>> {
-        Arc::new(ReentrantMutex::new(
-            FluxHandle::new_from_str_uri("", HandleFlags::NONE)
-                .expect("Failed to open FluxHandle for AsyncFluxFuture tokio test"),
-        ))
+    fn new_driver() -> TokioDriver {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = FluxHandle::new_from_str_uri("", HandleFlags::NONE)
+            .expect("Failed to open FluxHandle for AsyncFluxFuture tokio test");
+        let mut driver = TokioDriver::new(runtime);
+        driver.initialize(handle).unwrap();
+        driver
+    }
+
+    fn attach_future(driver: &TokioDriver, mut future: FluxFuture) -> AsyncFluxFuture {
+        let handle = driver.handle().unwrap();
+        let reactor = handle.get_reactor().unwrap();
+        future.set_reactor(&reactor).unwrap();
+        AsyncFluxFuture::new(future).unwrap()
+    }
+
+    fn await_with_driver(mut driver: TokioDriver, future: AsyncFluxFuture) {
+        let result = Rc::new(RefCell::new(None));
+        let task_result = result.clone();
+        let shutdown = driver.shutdown_token();
+        let owner_thread = std::thread::current().id();
+        driver.spawn_local(async move {
+            let completed = tokio::time::timeout(Duration::from_secs(10), future).await;
+            let on_owner_thread = owner_thread == std::thread::current().id();
+            *task_result.borrow_mut() = Some((
+                completed.is_ok_and(|future| future.get().is_ok()),
+                on_owner_thread,
+            ));
+            shutdown.cancel();
+        });
+        driver.run().unwrap();
+        assert_eq!(
+            *result.borrow(),
+            Some((true, true)),
+            "Flux future failed, timed out, or ran on another thread"
+        );
     }
 
     // ---- Construction within a Tokio runtime (no await) ----
@@ -189,80 +224,44 @@ mod tokio_tests {
 
     // ---- Actual await tests with TokioDriver ----
 
-    /// An empty wait_all is immediately fulfilled. With TokioDriver running,
-    /// the Flux polling fd becomes readable, the driver ticks the reactor via
-    /// process_readable_event_for_async, the c_callback fires and wakes the
-    /// Tokio task, causing poll() to return Poll::Ready.
-    #[tokio::test]
-    async fn await_empty_wait_all_completes_with_tokio_driver() {
-        let shared = open_shared_handle();
-        let mut driver = TokioDriver::spawn_async_driver(shared.clone()).unwrap();
-
-        let mut future = make_wait_all();
-        {
-            let handle = shared.lock();
-            let reactor = handle.get_reactor().unwrap();
-            future.set_reactor(&reactor).unwrap();
-        }
-
-        let af = AsyncFluxFuture::new(future).unwrap();
-
-        let result = tokio::time::timeout(Duration::from_secs(10), af).await;
-
-        driver.stop().unwrap();
-        assert!(
-            result.is_ok(),
-            "AsyncFluxFuture (wait_all) did not complete within 5 s"
-        );
+    #[test]
+    fn await_empty_wait_all_completes_with_tokio_driver() {
+        let driver = new_driver();
+        let future = attach_future(&driver, make_wait_all());
+        await_with_driver(driver, future);
     }
 
     /// A FluxFuture created with FluxFuture::new and an init callback that
     /// immediately fulfills the future should complete when awaited.
     /// The callback now receives &mut FluxFuture so it can call fulfill directly.
-    #[tokio::test]
-    async fn await_flux_future_new_completes_with_tokio_driver() {
-        let shared = open_shared_handle();
-        let mut driver = TokioDriver::spawn_async_driver(shared.clone()).unwrap();
-
-        let mut future = FluxFuture::new(|f: &mut BorrowedFluxFuture<'_>| {
+    #[test]
+    fn await_flux_future_new_completes_with_tokio_driver() {
+        let driver = new_driver();
+        let callback_on_owner = Rc::new(Cell::new(false));
+        let callback_thread = callback_on_owner.clone();
+        let owner_thread = std::thread::current().id();
+        let future = FluxFuture::new(move |f: &mut BorrowedFluxFuture<'_>| {
+            callback_thread.set(owner_thread == std::thread::current().id());
             let _ = f.fulfill(None::<Box<()>>);
         })
         .unwrap();
-        {
-            let handle = shared.lock();
-            let reactor = handle.get_reactor().unwrap();
-            future.set_reactor(&reactor).unwrap();
-        }
-
-        let af = AsyncFluxFuture::new(future).unwrap();
-
-        let result = tokio::time::timeout(Duration::from_secs(10), af).await;
-
-        driver.stop().unwrap();
-        assert!(
-            result.is_ok(),
-            "AsyncFluxFuture (FluxFuture::new) did not complete within 5 s"
-        );
+        let future = attach_future(&driver, future);
+        await_with_driver(driver, future);
+        assert!(callback_on_owner.get(), "initializer ran on another thread");
     }
 
-    #[tokio::test]
-    async fn drop_before_completion_with_tokio_driver_does_not_panic() {
-        let shared = open_shared_handle();
-        let mut driver = TokioDriver::spawn_async_driver(shared.clone()).unwrap();
+    #[test]
+    fn drop_before_completion_with_tokio_driver_does_not_panic() {
+        let mut driver = new_driver();
+        let future = attach_future(&driver, make_wait_all());
+        drop(future);
 
-        let mut future = make_wait_all();
-        {
-            let handle = shared.lock();
-            let reactor = handle.get_reactor().unwrap();
-            future.set_reactor(&reactor).unwrap();
-        }
-
-        {
-            let _af = AsyncFluxFuture::new(future).unwrap();
-            // dropped here without awaiting
-        }
-
-        driver.stop().unwrap();
+        let shutdown = driver.shutdown_token();
+        driver.spawn_local(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            shutdown.cancel();
+        });
+        driver.run().unwrap();
     }
 }
 
@@ -271,28 +270,63 @@ mod tokio_tests {
 //
 // These tests require the "smol" feature and use SmolDriver to drive
 // the Flux reactor via the polling file descriptor.
-// smol has no #[smol::test] attribute, so plain #[test] + smol::block_on
-// is used for await tests, with a thread + channel timeout for safety.
+// The local executor and reactor are driven together on the owner thread.
 // =========================================================================
 
 #[cfg(feature = "smol")]
 mod smol_tests {
-    use std::sync::Arc;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
     use std::time::Duration;
-
-    use parking_lot::ReentrantMutex;
 
     use super::*;
     use crate::async_driver::AsyncDriver;
-    use crate::async_driver::SmolDriver;
+    use crate::async_driver::{ShutdownToken, SmolDriver};
     use crate::future::BorrowedFluxFuture;
     use crate::handle::{FluxHandle, HandleFlags};
 
-    fn open_shared_handle() -> Arc<ReentrantMutex<FluxHandle>> {
-        Arc::new(ReentrantMutex::new(
-            FluxHandle::new_from_str_uri("", HandleFlags::NONE)
-                .expect("Failed to open FluxHandle for AsyncFluxFuture smol test"),
-        ))
+    fn new_driver() -> SmolDriver {
+        let executor = smol::LocalExecutor::new();
+        let handle = FluxHandle::new_from_str_uri("", HandleFlags::NONE)
+            .expect("Failed to open FluxHandle for AsyncFluxFuture smol test");
+        let mut driver = SmolDriver::new(executor);
+        driver.initialize(handle).unwrap();
+        driver
+    }
+
+    fn attach_future(driver: &SmolDriver, mut future: FluxFuture) -> AsyncFluxFuture {
+        let handle = driver.handle().unwrap();
+        let reactor = handle.get_reactor().unwrap();
+        future.set_reactor(&reactor).unwrap();
+        AsyncFluxFuture::new(future).unwrap()
+    }
+
+    fn await_with_driver(mut driver: SmolDriver, future: AsyncFluxFuture) {
+        let result = Rc::new(RefCell::new(None));
+        let task_result = result.clone();
+        let shutdown = driver.shutdown_token();
+        let owner_thread = std::thread::current().id();
+        driver
+            .spawn_local(async move {
+                let completed = smol::future::or(async { Some(future.await) }, async {
+                    smol::Timer::after(Duration::from_secs(10)).await;
+                    None
+                })
+                .await;
+                let on_owner_thread = owner_thread == std::thread::current().id();
+                *task_result.borrow_mut() = Some((
+                    completed.is_some_and(|future| future.get().is_ok()),
+                    on_owner_thread,
+                ));
+                shutdown.cancel();
+            })
+            .detach();
+        driver.run().unwrap();
+        assert_eq!(
+            *result.borrow(),
+            Some((true, true)),
+            "Flux future failed, timed out, or ran on another thread"
+        );
     }
 
     // ---- Construction within smol context (no await) ----
@@ -320,47 +354,11 @@ mod smol_tests {
 
     // ---- Actual await tests with SmolDriver ----
 
-    /// Runs `f` inside `smol::block_on` on a dedicated thread and asserts it
-    /// completes within 5 seconds. This provides a timeout for smol await tests
-    /// since smol has no built-in timeout primitive.
-    fn run_with_timeout<F, T>(f: F) -> T
-    where
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let result = f();
-            let _ = tx.send(result);
-        });
-        rx.recv_timeout(Duration::from_secs(30))
-            .expect("smol await test did not complete within 30 s")
-    }
-
     #[test]
     fn await_empty_wait_all_completes_with_smol_driver() {
-        run_with_timeout(|| {
-            let shared = open_shared_handle();
-            let mut driver = SmolDriver::spawn_async_driver(shared.clone()).unwrap();
-
-            let mut future = make_wait_all();
-            {
-                let handle = shared.lock();
-                let reactor = handle.get_reactor().unwrap();
-                future.set_reactor(&reactor).unwrap();
-            }
-
-            let af = AsyncFluxFuture::new(future).unwrap();
-            // {
-            //     let handle = shared.lock().unwrap();
-            //     let mut reactor = handle.get_reactor().unwrap();
-            //     reactor.run(crate::reactor::ReactorFlags::NOWAIT).unwrap();
-            // }
-
-            smol::block_on(af);
-
-            driver.stop().unwrap();
-        });
+        let driver = new_driver();
+        let future = attach_future(&driver, make_wait_all());
+        await_with_driver(driver, future);
     }
 
     /// A FluxFuture created with FluxFuture::new and an init callback that
@@ -368,45 +366,33 @@ mod smol_tests {
     /// The callback now receives &mut FluxFuture so it can call fulfill directly.
     #[test]
     fn await_flux_future_new_completes_with_smol_driver() {
-        run_with_timeout(|| {
-            let shared = open_shared_handle();
-            let mut driver = SmolDriver::spawn_async_driver(shared.clone()).unwrap();
-
-            let mut future = FluxFuture::new(|f: &mut BorrowedFluxFuture<'_>| {
-                let _ = f.fulfill(None::<Box<()>>);
-            })
-            .unwrap();
-            {
-                let handle = shared.lock();
-                let reactor = handle.get_reactor().unwrap();
-                future.set_reactor(&reactor).unwrap();
-            }
-
-            let af = AsyncFluxFuture::new(future).unwrap();
-
-            smol::block_on(af);
-
-            driver.stop().unwrap();
-        });
+        let driver = new_driver();
+        let callback_on_owner = Rc::new(Cell::new(false));
+        let callback_thread = callback_on_owner.clone();
+        let owner_thread = std::thread::current().id();
+        let future = FluxFuture::new(move |f: &mut BorrowedFluxFuture<'_>| {
+            callback_thread.set(owner_thread == std::thread::current().id());
+            let _ = f.fulfill(None::<Box<()>>);
+        })
+        .unwrap();
+        let future = attach_future(&driver, future);
+        await_with_driver(driver, future);
+        assert!(callback_on_owner.get(), "initializer ran on another thread");
     }
 
     #[test]
     fn drop_before_completion_with_smol_driver_does_not_panic() {
-        let shared = open_shared_handle();
-        let mut driver = SmolDriver::spawn_async_driver(shared.clone()).unwrap();
+        let mut driver = new_driver();
+        let future = attach_future(&driver, make_wait_all());
+        drop(future);
 
-        let mut future = make_wait_all();
-        {
-            let handle = shared.lock();
-            let reactor = handle.get_reactor().unwrap();
-            future.set_reactor(&reactor).unwrap();
-        }
-
-        {
-            let _af = AsyncFluxFuture::new(future).unwrap();
-            // dropped here without awaiting
-        }
-
-        driver.stop().unwrap();
+        let shutdown = driver.shutdown_token();
+        driver
+            .spawn_local(async move {
+                smol::Timer::after(Duration::from_millis(100)).await;
+                shutdown.cancel();
+            })
+            .detach();
+        driver.run().unwrap();
     }
 }

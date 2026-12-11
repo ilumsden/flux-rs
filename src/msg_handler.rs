@@ -1,22 +1,76 @@
+use std::cell::{Cell, RefCell};
 use std::ffi::{CString, c_void};
 use std::ops::{Deref, DerefMut};
+use std::rc::Rc;
 
 use flux_sys::core::{
     flux_match, flux_msg_handler_allow_rolemask, flux_msg_handler_create,
     flux_msg_handler_deny_rolemask, flux_msg_handler_destroy, flux_msg_handler_start,
-    flux_msg_handler_stop, flux_msg_handler_t, flux_msg_incref, flux_msg_t, flux_t,
+    flux_msg_handler_stop, flux_msg_handler_t, flux_msg_t, flux_t,
 };
 
 use crate::error::{Result, flux_try};
 use crate::flux_log_error;
 use crate::flux_ptr_management::{
-    AsFluxPtr, BorrowFluxPtr, BorrowFluxPtrNoArgs, Borrowed, FluxPtr, FromFluxPtr,
-    FromFluxPtrNoArgs, Owned, PossiblyDroppablePtr, define_as_flux_ptr_body,
+    AsFluxPtr, BorrowFluxPtr, BorrowFluxPtrNoArgs, Borrowed, FluxPtr, FromFluxPtr, Owned,
+    PossiblyDroppablePtr,
 };
 use crate::handle::{FluxHandle, OwnedFluxHandle};
-use crate::msg::{Message, MessageMatch, MessageRolemask, MessageType};
+use crate::msg::{BorrowedMessage, MessageMatch, MessageRolemask, MessageType};
 
-pub type MsgHandlerCallback = Box<dyn Fn(OwnedFluxHandle, BorrowedMsgHandler<'_>, Message)>;
+/// The type of a Rust callback invoked for a message that matches a [`MsgHandler`].
+///
+/// The callback is `FnMut` and may be invoked many times (once per matching message). It
+/// receives a borrowed [`BorrowedMsgHandler`] and [`BorrowedMessage`] valid for the
+/// invocation. To retain the message, call [`crate::msg::Message::to_owned`] for a shared
+/// reference or [`crate::msg::Message::try_clone`] for an independent copy.
+///
+/// It runs on the thread that runs the handle's reactor, so it does not need to be `Send`.
+/// A borrowed message cannot escape the callback:
+///
+/// ```compile_fail
+/// use flux_core::msg_handler::MsgHandlerCallback;
+/// let mut saved = None;
+/// let _: MsgHandlerCallback = Box::new(move |_, _, msg| { saved = Some(msg); });
+/// ```
+pub type MsgHandlerCallback =
+    Box<dyn for<'a> FnMut(OwnedFluxHandle, BorrowedMsgHandler<'a>, BorrowedMessage<'a>)>;
+
+/// The state Flux is given as the `arg` of a message handler.
+///
+/// A message handler can be destroyed while its own callback is running (e.g., a request
+/// handler that drops the last owner of its handler once it has replied), and C frees the
+/// handler immediately. The closure therefore must not be owned by the handler wrapper. It
+/// lives in this reference-counted cell, which the trampoline holds its own reference to for
+/// the duration of each invocation.
+pub(crate) struct HandlerCallbackCell {
+    callback: RefCell<MsgHandlerCallback>,
+    alive: Rc<Cell<bool>>,
+}
+
+impl HandlerCallbackCell {
+    pub(crate) fn new(callback: MsgHandlerCallback) -> Rc<Self> {
+        Rc::new(Self {
+            callback: RefCell::new(callback),
+            alive: Rc::new(Cell::new(true)),
+        })
+    }
+
+    pub(crate) fn as_arg(self: &Rc<Self>) -> *mut c_void {
+        Rc::as_ptr(self) as *mut c_void
+    }
+
+    unsafe fn acquire(arg: *mut c_void) -> Rc<Self> {
+        unsafe {
+            Rc::increment_strong_count(arg as *const Self);
+            Rc::from_raw(arg as *const Self)
+        }
+    }
+
+    fn try_borrow_mut(&self) -> Option<std::cell::RefMut<'_, MsgHandlerCallback>> {
+        self.callback.try_borrow_mut().ok()
+    }
+}
 
 pub(crate) extern "C" fn msg_handler_trampoline(
     h: *mut flux_t,
@@ -24,18 +78,19 @@ pub(crate) extern "C" fn msg_handler_trampoline(
     msg: *const flux_msg_t,
     arg: *mut c_void,
 ) {
-    let closure = unsafe { &mut *(arg as *mut MsgHandlerCallback) };
+    if arg.is_null() {
+        return;
+    }
+    // Hold our own strong reference for the whole invocation. If the callback causes the
+    // handler to be destroyed, this keeps the closure it is currently executing alive.
+    let cell = unsafe { HandlerCallbackCell::acquire(arg) };
     let handle = if let Ok(fh) = unsafe { FluxHandle::borrow_ptr(h) } {
         fh
     } else {
         return;
     };
-    // Increment the reference counter on the flux_msg_t pointer so that Message::drop
-    // does not free the C-owned handle.
-    unsafe {
-        flux_msg_incref(msg);
-    }
-    let msg = match unsafe { Message::from_ptr(msg as *mut flux_msg_t) } {
+    // Flux owns the message for the duration of this invocation.
+    let msg = match unsafe { BorrowedMessage::borrow_ptr(msg as *mut flux_msg_t) } {
         Ok(msg_obj) => msg_obj,
         Err(err) => {
             flux_log_error!(
@@ -46,8 +101,7 @@ pub(crate) extern "C" fn msg_handler_trampoline(
             return;
         }
     };
-    // Create the Rust MsgHandler with 'should_drop' set to false so that
-    // MsgHandler::drop does not free data owned by C
+    // The handler wrapper given to the callback only borrows the C handler
     let msg_handler = MsgHandler {
         c_handler: match FluxPtr::create_borrowed(mh) {
             Ok(handler_ptr) => handler_ptr,
@@ -60,13 +114,24 @@ pub(crate) extern "C" fn msg_handler_trampoline(
                 return;
             }
         },
-        _cb_box: None,
+        _cell: None,
+        alive: Some(cell.alive.clone()),
+    };
+    // A handler is not re-entrant: if the callback (indirectly) runs the reactor and the same
+    // handler matches again, Rust must not create two overlapping `&mut` to the closure.
+    // Fail loudly in the log instead of invoking the callback re-entrantly.
+    let Some(mut callback) = cell.try_borrow_mut() else {
+        flux_log_error!(
+            handle,
+            "A MsgHandler callback was invoked re-entrantly; dropping the message"
+        );
+        return;
     };
     if let Err(e) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let owned_handle = handle.to_owned().expect(
             "Calling FluxHandle::to_owned failed, but it should never fail since flux_incref should never result in the flux_t pointer becoming NULL"
         );
-        closure(owned_handle, msg_handler, msg)
+        (callback)(owned_handle, msg_handler, msg)
     })) {
         let panic_msg = if let Some(s) = e.downcast_ref::<&str>() {
             *s
@@ -85,7 +150,13 @@ pub(crate) extern "C" fn msg_handler_trampoline(
 
 pub struct MsgHandler<State: PossiblyDroppablePtr<flux_msg_handler_t> = Owned<flux_msg_handler_t>> {
     pub(crate) c_handler: FluxPtr<flux_msg_handler_t, State>,
-    pub(crate) _cb_box: Option<Box<MsgHandlerCallback>>,
+    /// A reference to the callback state, so it stays alive for as long as this handler wrapper
+    /// does, even though Flux is the one that invokes it.
+    pub(crate) _cell: Option<Rc<HandlerCallbackCell>>,
+    // Callback-borrowed wrappers share this flag with their owning wrapper. The C handler is
+    // destroyed immediately when the last owner drops, so these wrappers must stop using the
+    // raw pointer from that point on.
+    alive: Option<Rc<Cell<bool>>>,
 }
 
 pub type OwnedMsgHandler = MsgHandler<Owned<flux_msg_handler_t>>;
@@ -97,46 +168,62 @@ impl OwnedMsgHandler {
         matcher: MessageMatch,
         callback: MsgHandlerCallback,
     ) -> Result<Self> {
-        // Wrap the callback in a Box<Box<FnMut>> to ensure we get a thin pointer that is valid for C
-        let mut stable_cb = Box::new(callback);
-        let arg_ptr = &mut *stable_cb as *mut MsgHandlerCallback as *mut c_void;
-
+        let cell = HandlerCallbackCell::new(callback);
         let c_match: flux_match = (&matcher).into();
 
+        // C is only given a borrowed pointer to the cell. The cell is kept alive by `_cell`
+        // below, and by the trampoline for the duration of any invocation. C never frees it.
         let handler_ptr = flux_try!(flux_msg_handler_create(
             handle.h.as_mut_ptr(),
             c_match,
             Some(msg_handler_trampoline),
-            arg_ptr,
+            cell.as_arg(),
         ))?;
 
         Ok(Self {
             c_handler: FluxPtr::create_owned(handler_ptr, flux_msg_handler_destroy)?,
-            _cb_box: Some(stable_cb),
+            _cell: Some(cell.clone()),
+            alive: Some(cell.alive.clone()),
         })
     }
 }
 
 impl<State: PossiblyDroppablePtr<flux_msg_handler_t>> MsgHandler<State> {
+    fn is_alive(&self) -> bool {
+        self.alive.as_ref().is_none_or(|alive| alive.get())
+    }
+
     pub fn start(&mut self) {
+        if !self.is_alive() {
+            return;
+        }
         unsafe {
             flux_msg_handler_start(self.c_handler.as_mut_ptr());
         }
     }
 
     pub fn stop(&mut self) {
+        if !self.is_alive() {
+            return;
+        }
         unsafe {
             flux_msg_handler_stop(self.c_handler.as_mut_ptr());
         }
     }
 
     pub fn allow_rolemask(&mut self, rolemask: MessageRolemask) {
+        if !self.is_alive() {
+            return;
+        }
         unsafe {
             flux_msg_handler_allow_rolemask(self.c_handler.as_mut_ptr(), rolemask.bits());
         }
     }
 
     pub fn deny_rolemask(&mut self, rolemask: MessageRolemask) {
+        if !self.is_alive() {
+            return;
+        }
         unsafe {
             flux_msg_handler_deny_rolemask(self.c_handler.as_mut_ptr(), rolemask.bits());
         }
@@ -150,7 +237,8 @@ unsafe impl<'a> BorrowFluxPtr for BorrowedMsgHandler<'a> {
     unsafe fn borrow_raw(ptr: *mut Self::CType, _args: Self::FromRawArgs) -> Result<Self> {
         Ok(Self {
             c_handler: FluxPtr::create_borrowed(ptr)?,
-            _cb_box: None,
+            _cell: None,
+            alive: None,
         })
     }
 }
@@ -162,16 +250,33 @@ unsafe impl FromFluxPtr for OwnedMsgHandler {
     unsafe fn from_raw(ptr: *mut Self::CType, _args: Self::FromRawArgs) -> Result<Self> {
         Ok(Self {
             c_handler: FluxPtr::create_owned(ptr, flux_msg_handler_destroy)?,
-            _cb_box: None,
+            _cell: None,
+            alive: Some(Rc::new(Cell::new(true))),
         })
     }
 }
 
-unsafe impl<State: PossiblyDroppablePtr<flux_msg_handler_t>> AsFluxPtr for MsgHandler<State> {
-    define_as_flux_ptr_body!(flux_msg_handler_t, c_handler);
+impl<State: PossiblyDroppablePtr<flux_msg_handler_t>> Drop for MsgHandler<State> {
+    fn drop(&mut self) {
+        if State::IS_OWNED
+            && let Some(alive) = &self.alive
+        {
+            alive.set(false);
+        }
+    }
 }
 
-unsafe impl<State: PossiblyDroppablePtr<flux_msg_handler_t>> Send for MsgHandler<State> {}
+unsafe impl<State: PossiblyDroppablePtr<flux_msg_handler_t>> AsFluxPtr for MsgHandler<State> {
+    type CType = flux_msg_handler_t;
+
+    fn as_mut_ptr(&self) -> *mut Self::CType {
+        if self.is_alive() {
+            self.c_handler.as_mut_ptr()
+        } else {
+            std::ptr::null_mut()
+        }
+    }
+}
 
 pub struct MsgHandlerSpec {
     pub typemask: MessageType,
@@ -188,7 +293,9 @@ impl MsgHandlerSpec {
         rolemask: MessageRolemask,
     ) -> Self
     where
-        F: Fn(OwnedFluxHandle, BorrowedMsgHandler<'_>, Message) + Send + 'static,
+        F: for<'a> FnMut(OwnedFluxHandle, BorrowedMsgHandler<'a>, BorrowedMessage<'a>)
+            + Send
+            + 'static,
     {
         Self {
             typemask,

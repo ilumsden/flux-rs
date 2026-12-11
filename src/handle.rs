@@ -6,22 +6,24 @@ use bitflags::bitflags;
 use flux_sys::core::{
     FLUX_O_CLONE, FLUX_O_MATCHDEBUG, FLUX_O_NONBLOCK, FLUX_O_RPCTRACK, FLUX_O_TEST_NOSUB,
     FLUX_O_TRACE, FLUX_POLLERR, FLUX_POLLIN, FLUX_POLLOUT, flux_attr_get, flux_attr_set,
-    flux_aux_get, flux_aux_set, flux_clone, flux_close, flux_comms_error_set, flux_get_rank,
-    flux_get_reactor, flux_get_size, flux_incref, flux_log, flux_log_set_appname,
+    flux_aux_get, flux_aux_set, flux_clone, flux_close, flux_comms_error_set, flux_flags_get,
+    flux_get_rank, flux_get_reactor, flux_get_size, flux_incref, flux_log, flux_log_set_appname,
     flux_log_set_procid, flux_match, flux_msg_t, flux_open, flux_pollevents, flux_pollfd,
-    flux_reactor_destroy, flux_reactor_t, flux_reconnect, flux_recv, flux_requeue, flux_respond,
-    flux_respond_error, flux_respond_raw, flux_send, flux_set_reactor, flux_t,
+    flux_reactor_t, flux_reconnect, flux_recv, flux_requeue, flux_respond, flux_respond_error,
+    flux_respond_raw, flux_send, flux_set_reactor, flux_t,
 };
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::callback_store::{CallbackCell, anchor_reactor, aux_get_or_create};
 use crate::error::{FluxError, Result, flux_try};
 use crate::flux_ptr_management::{
     AsFluxPtr, BorrowFluxPtr, BorrowFluxPtrNoArgs, Borrowed, FluxPtr, FromFluxPtr,
     FromFluxPtrNoArgs, IntoFluxPtr, Owned, PossiblyDroppablePtr, define_as_flux_ptr_body,
+    define_into_flux_ptr_body,
 };
 use crate::msg::{Message, MessageMatch};
-use crate::reactor::{BorrowedReactor, OwnedReactor, Reactor};
+use crate::reactor::{BorrowedReactor, Reactor};
 use crate::request::Request;
 use crate::rpc::{Rpc, RpcFlags, RpcNodeId};
 use crate::uri::BaseUri;
@@ -177,16 +179,51 @@ pub(crate) struct AuxThinPtrWrapper {
     pub(crate) inner: Box<dyn Any + Send + Sync>,
 }
 
-pub(crate) type CommErrHandler = Box<dyn Fn(OwnedFluxHandle) -> i32 + Send + Sync>;
+/// The type of a comms error handler: a Rust closure Flux runs when sending or receiving
+/// a message on a handle fails.
+pub(crate) type CommErrHandler = Box<dyn FnMut(OwnedFluxHandle) -> i32 + Send>;
+
+type CommErrCell = CallbackCell<CommErrHandler>;
+
+/// Aux storage key for the comms error handler closures installed by `set_comms_error_handler`.
+const COMM_ERR_AUX_KEY: &CStr = c"flux.rust.handle_comm_err_handlers";
+/// Aux storage key for the reactor reference taken by `set_reactor`.
+const REACTOR_AUX_KEY: &CStr = c"flux.rust.handle_reactor";
+/// Aux storage key under which a clone records the root handle it was cloned from.
+const ROOT_AUX_KEY: &CStr = c"flux.rust.handle_root";
+
+/// The namespace reserved for this crate's internal handle aux storage.
+const PRIVATE_AUX_PREFIX: &str = "flux.rust.";
+
+fn check_public_aux_name(name: &str) -> Result<()> {
+    if name.starts_with(PRIVATE_AUX_PREFIX) {
+        return Err(FluxError::Logic(format!(
+            "Aux key '{}' uses the reserved prefix '{}'",
+            name, PRIVATE_AUX_PREFIX
+        )));
+    }
+    Ok(())
+}
+
+/// Closures installed as the comms error handler on one handle.
+///
+/// Flux stores the comms error callback on the *root* handle, i.e., the original handle that
+/// all `flux_clone`s derive from, and not on the clone it was set through. The closure must
+/// therefore live as long as that root handle, which is exactly what its own aux storage
+/// provides. Keeping it in the wrapper that happened to install it would leave the root
+/// holding a dangling pointer as soon as that wrapper (or the clone) is dropped.
+///
+/// Replaced closures are kept until the handle is destroyed because a replacement can happen
+/// from inside the closure being replaced.
+#[derive(Default)]
+struct CommErrHandlers {
+    cells: Vec<Arc<CommErrCell>>,
+}
 
 /// A handle to a Flux message broker.
 pub struct FluxHandle<State: PossiblyDroppablePtr<flux_t> = Owned<flux_t>> {
     /// The underlying `flux_t` C pointer.
     pub(crate) h: FluxPtr<flux_t, State>,
-    /// A field to store the user provided comm error handler to make sure it
-    /// does not get deallocated too early.
-    comm_error_handler_cb: Option<Arc<CommErrHandler>>,
-    curr_set_reactor: Option<OwnedReactor>,
 }
 
 pub type OwnedFluxHandle = FluxHandle<Owned<flux_t>>;
@@ -208,11 +245,7 @@ impl OwnedFluxHandle {
             unsafe { flux_open(c_uri.as_ptr(), flags.bits() as _) }
         };
         let flux_handle_rs = FluxPtr::create_owned(flux_handle, flux_close)?;
-        Ok(Self {
-            h: flux_handle_rs,
-            comm_error_handler_cb: None,
-            curr_set_reactor: None,
-        })
+        Ok(Self { h: flux_handle_rs })
     }
 }
 
@@ -241,8 +274,6 @@ impl<State: PossiblyDroppablePtr<flux_t>> FluxHandle<State> {
         }
         Ok(FluxHandle {
             h: FluxPtr::create_owned(self.h.as_mut_ptr(), flux_close)?,
-            comm_error_handler_cb: self.comm_error_handler_cb.clone(),
-            curr_set_reactor: self.curr_set_reactor.clone(),
         })
     }
 
@@ -296,7 +327,10 @@ impl<State: PossiblyDroppablePtr<flux_t>> FluxHandle<State> {
     }
 
     /// Attach application-specific data to the Flux handle under the provided name.
+    ///
+    /// Names beginning with `flux.rust.` are reserved for this crate and rejected.
     pub fn set_aux<T: Send + Sync + 'static>(&mut self, name: &str, data: T) -> Result<()> {
+        check_public_aux_name(name)?;
         // Convert the name to a C String
         let c_name = CString::new(name)?;
         // Put the data on the heap, and wrap in an AuxThinPtrWrapper object to ensure
@@ -326,11 +360,10 @@ impl<State: PossiblyDroppablePtr<flux_t>> FluxHandle<State> {
         };
         // Handle failure
         if rc == -1 {
+            // Capture errno before dropping user data, whose Drop impl may clobber errno
+            let err = std::io::Error::last_os_error();
             let _ = unsafe { Box::from_raw(raw_data_ptr as *mut AuxThinPtrWrapper) };
-            return Err(FluxError::System(
-                "flux_aux_set",
-                std::io::Error::last_os_error(),
-            ));
+            return Err(FluxError::System("flux_aux_set", err));
         }
         Ok(())
     }
@@ -339,6 +372,7 @@ impl<State: PossiblyDroppablePtr<flux_t>> FluxHandle<State> {
     ///
     /// This method requires that the generic type for this method matches the type of the data passed
     /// to `set_aux`. If it does not, an error will be returned.
+    /// Names beginning with `flux.rust.` are reserved for this crate and rejected.
     pub fn get_aux<T: 'static>(&self, name: &str) -> Result<&T> {
         let raw_ptr = self.get_aux_raw(name)?;
         let wrapper = unsafe { &*(raw_ptr as *const AuxThinPtrWrapper) };
@@ -357,29 +391,31 @@ impl<State: PossiblyDroppablePtr<flux_t>> FluxHandle<State> {
     /// This method simply returns the raw C pointer obtained through `flux_aux_get`. It is intended for
     /// the unlikely scenario of obtaining application-specfiic data that was set by another programming
     /// language (e.g., C). If the data was set by Rust, use `get_aux` instead.
+    /// Names beginning with `flux.rust.` are reserved for this crate and rejected.
     pub fn get_aux_raw(&self, name: &str) -> Result<*mut c_void> {
+        check_public_aux_name(name)?;
         let c_name = CString::new(name)?;
         flux_try!(flux_aux_get(self.h.as_mut_ptr(), c_name.as_ptr()))
     }
 
     /// Configure a callback to be run internally by `libflux_core` if an error
     /// occurs when sending or receiving messages on this handle.
+    ///
+    /// The callback is stored on the root handle that this handle was cloned from (if any),
+    /// which is how Flux itself behaves, and it stays valid for as long as that root handle
+    /// does, regardless of which wrapper installed it. It returns `0` to retry the failed
+    /// operation or `-1` to give up.
     pub fn set_comms_error_handler<F>(&mut self, handler: F) -> Result<()>
     where
-        F: Fn(FluxHandle) -> i32 + Send + Sync + 'static,
+        F: FnMut(FluxHandle) -> i32 + Send + 'static,
     {
-        let cb: CommErrHandler = Box::new(handler);
-        let wrapped_handler = Arc::new(cb);
-
-        self.comm_error_handler_cb = Some(wrapped_handler.clone());
-
-        // Get a thin pointer to the closure.
-        let arg_ptr = Arc::as_ptr(&wrapped_handler) as *mut c_void;
-
         // Actual C callback function
         extern "C" fn trampoline(h: *mut flux_t, arg: *mut c_void) -> c_int {
-            // Cast arg back to the real Rust callback
-            let closure = unsafe { &*(arg as *const CommErrHandler) };
+            if arg.is_null() {
+                return -1;
+            }
+            // Keep the closure alive for the whole call, even if it replaces itself
+            let cell = unsafe { CommErrCell::acquire(arg) };
             // Create a FluxHandle that will not call flux_close on drop to pass to the closure
             // We call flux_incref here so that the destructor of FluxHandle does not reduce the
             // reference count to 0.
@@ -393,7 +429,11 @@ impl<State: PossiblyDroppablePtr<flux_t>> FluxHandle<State> {
                     return -1;
                 }
             };
-            // Inovke the user closure
+            let Some(mut closure) = cell.try_borrow_mut() else {
+                flux_log_error!(handle, "The comms error handler was invoked re-entrantly");
+                return -1;
+            };
+            // Invoke the user closure
             match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| closure(handle.clone())))
             {
                 Ok(rc) => rc,
@@ -415,12 +455,52 @@ impl<State: PossiblyDroppablePtr<flux_t>> FluxHandle<State> {
             }
         }
 
-        // Set the error handler
+        let cell = CommErrCell::new(Box::new(handler));
+        let arg_ptr = cell.as_arg();
+        // Keep the closure in the aux storage of the root handle, whose lifetime matches the
+        // lifetime of the callback pointer Flux stores there.
+        let root = self.root_handle_ptr()?;
+        // SAFETY: `root` is a live handle, the key is only used with this type, and `&mut self`
+        // rules out concurrent use through this wrapper.
+        let handlers = unsafe {
+            aux_get_or_create::<flux_t, CommErrHandlers>(
+                root,
+                COMM_ERR_AUX_KEY,
+                flux_aux_get,
+                flux_aux_set,
+            )?
+        };
+        // Register the pointer with C only after the cell has a home that outlives it
+        unsafe { (*handlers).cells.push(cell) };
         unsafe {
             flux_comms_error_set(self.h.as_mut_ptr(), Some(trampoline), arg_ptr);
         }
-
         Ok(())
+    }
+
+    /// The `flux_t` that Flux treats as the owner of this handle's connection-level state: the
+    /// original handle at the top of the `flux_clone` chain.
+    ///
+    /// Flux does not expose the parent of a clone, so clones made through this crate record
+    /// their root in their own aux storage (see `TryFrom<&FluxHandle>`). A clone is never
+    /// freed after its root, because it holds a reference on its parent, so the recorded
+    /// pointer stays valid for as long as the clone does.
+    ///
+    /// Returns an error for a clone that was created by C code, since its root is unknown.
+    fn root_handle_ptr(&self) -> Result<*mut flux_t> {
+        let ptr = self.h.as_mut_ptr();
+        let flags = unsafe { flux_flags_get(ptr) } as u32;
+        if flags & FLUX_O_CLONE == 0 {
+            return Ok(ptr);
+        }
+        let recorded = unsafe { flux_aux_get(ptr, ROOT_AUX_KEY.as_ptr()) };
+        if recorded.is_null() {
+            return Err(FluxError::Logic(
+                "Cannot determine the root handle of a handle that was cloned outside of this crate"
+                    .to_string(),
+            ));
+        }
+        Ok(recorded as *mut flux_t)
     }
 
     /// Get the Reactor object associated with this handle.
@@ -441,9 +521,18 @@ impl<State: PossiblyDroppablePtr<flux_t>> FluxHandle<State> {
         &mut self,
         reactor: &Reactor<ReactState>,
     ) -> Result<()> {
-        flux_try!(empty_ok flux_set_reactor(self.h.as_mut_ptr(), reactor.c_reactor.as_mut_ptr()))?;
-        self.curr_set_reactor = Some(reactor.to_owned()?);
-        Ok(())
+        let reactor_ptr = reactor.c_reactor.as_mut_ptr();
+        flux_try!(empty_ok flux_set_reactor(self.h.as_mut_ptr(), reactor_ptr))?;
+        // The handle only stores a raw pointer to the reactor, so tie a reference to the C
+        // handle itself (not to this wrapper, which may be a short-lived view of it).
+        unsafe {
+            anchor_reactor(
+                self.h.as_mut_ptr(),
+                REACTOR_AUX_KEY,
+                flux_aux_set,
+                reactor_ptr,
+            )
+        }
     }
 
     /// Send the provided message with the Flux broker associated with the handle.
@@ -725,11 +814,25 @@ impl<State: PossiblyDroppablePtr<flux_t>> TryFrom<&FluxHandle<State>> for OwnedF
     /// `FluxHandle`'s implementation of `Clone` instead.
     fn try_from(value: &FluxHandle<State>) -> Result<OwnedFluxHandle> {
         let cloned_flux_handle = flux_try!(flux_clone(value.h.as_mut_ptr()))?;
-        Ok(FluxHandle {
+        let cloned = FluxHandle {
             h: FluxPtr::create_owned(cloned_flux_handle, flux_close)?,
-            comm_error_handler_cb: value.comm_error_handler_cb.clone(),
-            curr_set_reactor: None,
-        })
+        };
+        // Record the root so the clone can later install connection-level callbacks on it.
+        // This is best-effort: if the source is itself a C-made clone its root is unknown, and
+        // the new clone then reports that the same way when asked.
+        if let Ok(root) = value.root_handle_ptr() {
+            // No destructor: the pointer is a plain back-reference, kept alive by the
+            // reference the clone holds on its parent.
+            unsafe {
+                flux_aux_set(
+                    cloned_flux_handle,
+                    ROOT_AUX_KEY.as_ptr(),
+                    root as *mut c_void,
+                    None,
+                );
+            }
+        }
+        Ok(cloned)
     }
 }
 
@@ -740,8 +843,6 @@ unsafe impl<'a> BorrowFluxPtr for BorrowedFluxHandle<'a> {
     unsafe fn borrow_raw(ptr: *mut Self::CType, _args: Self::FromRawArgs) -> Result<Self> {
         Ok(Self {
             h: FluxPtr::create_borrowed(ptr)?,
-            comm_error_handler_cb: None,
-            curr_set_reactor: None,
         })
     }
 }
@@ -753,8 +854,6 @@ unsafe impl FromFluxPtr for OwnedFluxHandle {
     unsafe fn from_raw(ptr: *mut Self::CType, _args: Self::FromRawArgs) -> Result<Self> {
         Ok(Self {
             h: FluxPtr::create_owned(ptr, flux_close)?,
-            comm_error_handler_cb: None,
-            curr_set_reactor: None,
         })
     }
 }
@@ -763,94 +862,8 @@ unsafe impl<State: PossiblyDroppablePtr<flux_t>> AsFluxPtr for FluxHandle<State>
     define_as_flux_ptr_body!(flux_t, h);
 }
 
-extern "C" fn drop_comm_handler(ptr: *mut c_void) {
-    if !ptr.is_null() {
-        drop(unsafe { Box::from_raw(ptr as *mut Arc<CommErrHandler>) });
-    }
-}
-
-extern "C" fn drop_curr_reactor(ptr: *mut c_void) {
-    if !ptr.is_null() {
-        let reactor_ptr = ptr as *mut flux_reactor_t;
-        unsafe { flux_reactor_destroy(reactor_ptr) };
-    }
-}
-
 unsafe impl IntoFluxPtr for OwnedFluxHandle {
-    // We use an alternate implementation here for `into_raw` to prevent
-    // the comm error handler callback or reactor from dangling
-    fn into_raw(self) -> *mut Self::CType {
-        // Move all fields out of the struct
-        let FluxHandle {
-            h,
-            comm_error_handler_cb,
-            curr_set_reactor,
-        } = self;
-        // Extract the raw flux_t pointer
-        let raw = h.into_raw();
-        // If `comm_err_handler_cb` is not `None`, box it and convert it to a raw void*.
-        // Otherwise, simply set `comm_err_handler_ptr` to `NULL`
-        let comm_err_handler_ptr = comm_error_handler_cb
-            .map(|cb| Box::into_raw(Box::new(cb)))
-            .unwrap_or(std::ptr::null_mut()) as *mut c_void;
-        // If `curr_set_reactor` is not `None`, assume ownership over the underlying `flux_reactor_t` pointer.
-        // Otherwise, simply set `reactor_ptr` to `NULL`.
-        let reactor_ptr = curr_set_reactor
-            .map(|reactor| reactor.into_raw())
-            .unwrap_or(std::ptr::null_mut()) as *mut c_void;
-
-        // If `comm_err_handler_ptr` is not `NULL`, add the pointer to aux storage with
-        // the appropriate destructor
-        let rc_comm = if !comm_err_handler_ptr.is_null() {
-            unsafe {
-                flux_aux_set(
-                    raw,
-                    c"flux.rust.__handle_comm_err_callback".as_ptr(),
-                    comm_err_handler_ptr,
-                    Some(drop_comm_handler),
-                )
-            }
-        } else {
-            0
-        };
-
-        // If `reactor_ptr` is not `NULL`, add the pointer to aux storage with
-        // the appropriate destructor
-        let rc_reactor = if !reactor_ptr.is_null() {
-            unsafe {
-                flux_aux_set(
-                    raw,
-                    c"flux.rust.__handle_curr_reactor".as_ptr(),
-                    reactor_ptr,
-                    Some(drop_curr_reactor),
-                )
-            }
-        } else {
-            0
-        };
-
-        // If adding either pointer to aux storage failed, we need to clean up everything because it is in
-        // an invalid state for giving up ownership of the `flux_t` pointer. In that case, we return `NULL`.
-        // Otherwise, everything went well, and we return the `flux_t` pointer.
-        if rc_comm < 0 || rc_reactor < 0 {
-            unsafe { flux_close(raw) };
-            // We only have to clean up `comm_err_handler_ptr` when:
-            // 1. We have a pointer to clean up
-            // 2. The clean up has not already been done by Flux via aux storage
-            if !comm_err_handler_ptr.is_null() && rc_comm < 0 {
-                drop(unsafe { Box::from_raw(comm_err_handler_ptr as *mut Arc<CommErrHandler>) });
-            }
-            // We only have to clean up `reactor_ptr` when:
-            // 1. We have a pointer to clean up
-            // 2. The clean up has not already been done by Flux via aux storage
-            if !reactor_ptr.is_null() && rc_reactor < 0 {
-                unsafe { flux_reactor_destroy(reactor_ptr as *mut flux_reactor_t) };
-            }
-            std::ptr::null_mut()
-        } else {
-            raw
-        }
-    }
+    // Everything the C handle depends on (comms error handlers, the reactor reference) lives
+    // in its own aux storage, so the raw pointer can be handed over as-is.
+    define_into_flux_ptr_body!(h);
 }
-
-unsafe impl<State: PossiblyDroppablePtr<flux_t>> Send for FluxHandle<State> {}

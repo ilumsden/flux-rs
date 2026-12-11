@@ -1,5 +1,11 @@
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::task::{Context, Poll, Waker};
 
 use flux_sys::core::{flux_future_destroy, flux_future_incref, flux_future_t};
 
@@ -7,8 +13,10 @@ use crate::error::FluxError;
 use crate::flux_ptr_management::{
     BorrowFluxPtrNoArgs, Borrowed, FromFluxPtrNoArgs, IntoFluxPtr, Owned,
 };
+use crate::future::async_future::AsyncFluxFuture;
+use crate::future::sync_future::BorrowedFluxFuture;
 use crate::future::sync_future::{FluxFuture, create_wait_all_future, create_wait_any_future};
-use crate::reactor::Reactor;
+use crate::reactor::{Reactor, ReactorFlags};
 use crate::tests::common::with_handle;
 
 // =========================================================================
@@ -16,12 +24,14 @@ use crate::tests::common::with_handle;
 // =========================================================================
 
 fn make_wait_all() -> FluxFuture {
-    create_wait_all_future::<Owned<flux_future_t>>(HashMap::new())
+    // SAFETY: this helper creates an empty collective, so it has no child callbacks to outlive it.
+    unsafe { create_wait_all_future::<Owned<flux_future_t>>(HashMap::new()) }
         .expect("Failed to create empty wait_all future")
 }
 
 fn make_wait_any() -> FluxFuture {
-    create_wait_any_future::<Owned<flux_future_t>>(HashMap::new())
+    // SAFETY: this helper creates an empty collective, so it has no child callbacks to outlive it.
+    unsafe { create_wait_any_future::<Owned<flux_future_t>>(HashMap::new()) }
         .expect("Failed to create empty wait_any future")
 }
 
@@ -30,7 +40,46 @@ fn make_wait_all_with_child(name: &str) -> FluxFuture {
     let child = make_wait_all();
     let mut map = HashMap::new();
     map.insert(name.to_string(), child);
-    create_wait_all_future(map).expect("Failed to create wait_all future with child")
+    // SAFETY: the returned parent owns the only child reference in this helper.
+    unsafe { create_wait_all_future(map) }.expect("Failed to create wait_all future with child")
+}
+
+/// Increments a shared counter when dropped, to observe exactly when a Rust-side
+/// callback closure is freed.
+struct DropCounter(Arc<AtomicUsize>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+struct PanicOnDrop(Arc<AtomicUsize>);
+
+impl Drop for PanicOnDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        std::panic::panic_any(PanickingPanicPayload);
+    }
+}
+
+struct PanickingPanicPayload;
+
+impl Drop for PanickingPanicPayload {
+    fn drop(&mut self) {
+        panic!("panic payload dropped");
+    }
+}
+
+/// A future created with `FluxFuture::new` plus a standalone reactor attached, so that
+/// `then` can be used and driven with `Reactor::run` without a broker connection.
+fn make_future_with_reactor() -> (FluxFuture, Reactor) {
+    let reactor = Reactor::new().expect("Failed to create reactor");
+    let mut future = FluxFuture::new(|_| {}).expect("Failed to create future");
+    future
+        .set_reactor(&reactor)
+        .expect("Failed to set reactor on future");
+    (future, reactor)
 }
 
 #[derive(Debug, PartialEq)]
@@ -55,93 +104,304 @@ fn new_produces_non_null_future() {
 }
 
 #[test]
-fn new_stores_init_cb() {
-    let future = FluxFuture::new(|_| {}).unwrap();
-    assert!(future._init_cb.is_some());
-}
-
-#[test]
 fn new_future_is_owning() {
     let future = FluxFuture::new(|_| {}).unwrap();
     assert!(future.c_future.is_owned());
 }
 
 // =========================================================================
-// _init_cb preservation through Clone and to_owned
+// Ownership of the initializer closure passed to FluxFuture::new
+//
+// The closure is handed to C as a raw pointer and may be invoked later (e.g., by
+// `then` or `wait_for`), so it must live exactly as long as the C future, not as
+// long as any particular Rust wrapper.
 // =========================================================================
 
 #[test]
-fn clone_of_new_future_preserves_init_cb() {
-    let future = FluxFuture::new(|_| {}).unwrap();
+fn init_closure_lives_until_last_c_reference_is_released() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(drops.clone());
+    let future = FluxFuture::new(move |_| {
+        let _keep = &guard;
+    })
+    .unwrap();
+
+    // Take a second reference through a wrapper that has no Rust-side state
+    let ptr = future.c_future.as_mut_ptr();
+    unsafe { flux_future_incref(ptr) };
+    let other = unsafe { FluxFuture::from_ptr(ptr) }.unwrap();
+
+    drop(future);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        0,
+        "initializer was freed while C still holds a reference to the future"
+    );
+    drop(other);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn init_closure_survives_clone_and_is_freed_once() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(drops.clone());
+    let future = FluxFuture::new(move |_| {
+        let _keep = &guard;
+    })
+    .unwrap();
     let clone = future.clone();
-    assert!(clone._init_cb.is_some());
-}
-
-#[test]
-fn clone_init_cb_shares_same_arc() {
-    let future = FluxFuture::new(|_| {}).unwrap();
-    let clone = future.clone();
-    assert!(Arc::ptr_eq(
-        future._init_cb.as_ref().unwrap(),
-        clone._init_cb.as_ref().unwrap()
-    ));
-}
-
-#[test]
-fn clone_of_wait_all_has_no_init_cb() {
-    // Futures not created via new() propagate their None _init_cb through clone.
-    let future = make_wait_all();
-    let clone = future.clone();
-    assert!(clone._init_cb.is_none());
-}
-
-#[test]
-fn to_owned_of_new_future_preserves_init_cb() {
-    let future = FluxFuture::new(|_| {}).unwrap();
     let owned = future.to_owned().unwrap();
-    assert!(owned._init_cb.is_some());
+    drop(future);
+    drop(clone);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(owned);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 #[test]
-fn to_owned_init_cb_shares_same_arc() {
-    let future = FluxFuture::new(|_| {}).unwrap();
-    let owned = future.to_owned().unwrap();
-    assert!(Arc::ptr_eq(
-        future._init_cb.as_ref().unwrap(),
-        owned._init_cb.as_ref().unwrap()
-    ));
-}
-
-#[test]
-fn to_owned_of_wait_all_has_no_init_cb() {
-    let future = make_wait_all();
-    let owned = future.to_owned().unwrap();
-    assert!(owned._init_cb.is_none());
-}
-
-#[test]
-fn borrow_ptr_has_no_init_cb() {
+fn borrowed_and_from_ptr_wrappers_are_plain_wrappers() {
     let future = make_wait_all();
     let ptr = future.c_future.as_mut_ptr();
     let borrowed = unsafe { FluxFuture::borrow_ptr(ptr) }.unwrap();
-    assert!(borrowed._init_cb.is_none());
-}
-
-#[test]
-fn from_ptr_has_no_init_cb() {
-    let future = make_wait_all();
-    let ptr = future.c_future.as_mut_ptr();
-    // incref so both future and owned can drop cleanly
+    assert!(!borrowed.c_future.is_owned());
     unsafe { flux_future_incref(ptr) };
     let owned = unsafe { FluxFuture::from_ptr(ptr) }.unwrap();
-    assert!(owned._init_cb.is_none());
+    assert!(owned.c_future.is_owned());
+}
+
+// =========================================================================
+// FluxFuture::then
+// =========================================================================
+
+#[test]
+fn then_without_reactor_returns_error_and_frees_callback() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(drops.clone());
+    let mut future = FluxFuture::new(|_| {}).unwrap();
+    let res = future.then(-1.0, move |_f: &mut BorrowedFluxFuture<'_>| {
+        let _keep = &guard;
+    });
+    assert!(res.is_err(), "flux_future_then requires a reactor");
+    drop(future);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "callback must be freed exactly once when the future is destroyed"
+    );
 }
 
 #[test]
-fn get_child_has_no_init_cb() {
-    let future = make_wait_all_with_child("child");
-    let child = future.get_child("child").unwrap().unwrap();
-    assert!(child._init_cb.is_none());
+fn then_callback_is_freed_when_future_is_dropped_without_firing() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(drops.clone());
+    let (mut future, _reactor) = make_future_with_reactor();
+    future
+        .then(-1.0, move |_f: &mut BorrowedFluxFuture<'_>| {
+            let _keep = &guard;
+        })
+        .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(future);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "callback leaked because the future was dropped before it fired"
+    );
+}
+
+#[test]
+fn then_callback_runs_when_future_is_fulfilled() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_cb = calls.clone();
+    let (mut future, mut reactor) = make_future_with_reactor();
+    future
+        .then(-1.0, move |_f: &mut BorrowedFluxFuture<'_>| {
+            calls_in_cb.fetch_add(1, Ordering::SeqCst);
+        })
+        .unwrap();
+    future.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn then_callback_can_fire_repeatedly_after_reset() {
+    // Flux keeps the continuation (and its argument) registered across `reset`, so a
+    // streaming future invokes it once per fulfillment. Each invocation must borrow the
+    // callback state rather than consuming it.
+    let calls = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let calls_in_cb = calls.clone();
+    let guard = DropCounter(drops.clone());
+    let (mut future, mut reactor) = make_future_with_reactor();
+    future
+        .then(-1.0, move |f: &mut BorrowedFluxFuture<'_>| {
+            let _keep = &guard;
+            calls_in_cb.fetch_add(1, Ordering::SeqCst);
+            f.reset().unwrap();
+        })
+        .unwrap();
+
+    for expected in 1..=3 {
+        future.fulfill(None::<Box<()>>).unwrap();
+        reactor.run(ReactorFlags::NOWAIT).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "callback state was freed by an invocation"
+        );
+    }
+    drop(future);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn callbacks_can_capture_thread_local_state() {
+    let initialized = Rc::new(Cell::new(0));
+    let init_capture = Rc::clone(&initialized);
+    let mut future = FluxFuture::new(move |_| init_capture.set(init_capture.get() + 1)).unwrap();
+    let mut reactor = Reactor::new().unwrap();
+    future.set_reactor(&reactor).unwrap();
+    let calls = Rc::new(Cell::new(0));
+    let callback_capture = Rc::clone(&calls);
+    future
+        .then(-1.0, move |_| {
+            callback_capture.set(callback_capture.get() + 1)
+        })
+        .unwrap();
+    assert_eq!(initialized.get(), 1);
+    future.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn async_future_can_be_rewrapped_after_reset() {
+    let (future, mut reactor) = make_future_with_reactor();
+    let mut producer = future.clone();
+    let mut context = Context::from_waker(Waker::noop());
+    let mut future = AsyncFluxFuture::new(future).unwrap();
+
+    for value in 0..3u32 {
+        assert!(matches!(
+            Pin::new(&mut future).poll(&mut context),
+            Poll::Pending
+        ));
+        producer.fulfill(Some(Box::new(value))).unwrap();
+        reactor.run(ReactorFlags::NOWAIT).unwrap();
+        let Poll::Ready(mut completed) = Pin::new(&mut future).poll(&mut context) else {
+            panic!("future did not complete for value {value}");
+        };
+        let result = completed.get().unwrap() as *const u32;
+        assert_eq!(unsafe { *result }, value);
+        completed.reset().unwrap();
+        drop(future);
+        future = AsyncFluxFuture::new(completed).unwrap();
+    }
+}
+
+#[test]
+fn async_future_rejects_second_active_wrapper_and_releases_claim_on_drop() {
+    let (future, _reactor) = make_future_with_reactor();
+    let clone = future.clone();
+    let async_future = AsyncFluxFuture::new(future).unwrap();
+
+    assert!(matches!(
+        AsyncFluxFuture::new(clone.clone()),
+        Err(FluxError::Logic(_))
+    ));
+    drop(async_future);
+
+    // Dropping the first wrapper relinquishes the single Flux `then` slot.
+    let async_future = AsyncFluxFuture::new(clone).unwrap();
+    drop(async_future);
+}
+
+#[test]
+fn completed_bridge_can_be_rewrapped_before_old_wrapper_is_dropped() {
+    let (future, mut reactor) = make_future_with_reactor();
+    let mut producer = future.clone();
+    let mut old = AsyncFluxFuture::new(future).unwrap();
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut old).poll(&mut context),
+        Poll::Pending
+    ));
+
+    producer.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    let Poll::Ready(mut completed) = Pin::new(&mut old).poll(&mut context) else {
+        panic!("first async bridge did not complete");
+    };
+    completed.reset().unwrap();
+    let next = AsyncFluxFuture::new(completed).unwrap();
+
+    // Dropping the stale completed wrapper must not release the newer wrapper's claim.
+    drop(old);
+    assert!(matches!(
+        AsyncFluxFuture::new(producer.clone()),
+        Err(FluxError::Logic(_))
+    ));
+    drop(next);
+    assert!(AsyncFluxFuture::new(producer).is_ok());
+}
+
+#[test]
+fn async_future_rejects_existing_synchronous_then_callback() {
+    let (mut future, _reactor) = make_future_with_reactor();
+    future.then(-1.0, |_| {}).unwrap();
+    assert!(matches!(
+        AsyncFluxFuture::new(future),
+        Err(FluxError::Logic(_))
+    ));
+}
+
+#[test]
+fn public_then_cannot_replace_active_async_bridge() {
+    let (future, mut reactor) = make_future_with_reactor();
+    let mut producer = future.clone();
+    let mut async_future = AsyncFluxFuture::new(future).unwrap();
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut async_future).poll(&mut context),
+        Poll::Pending
+    ));
+
+    assert!(matches!(
+        producer.then(-1.0, |_| {}),
+        Err(FluxError::Logic(_))
+    ));
+    producer.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert!(matches!(
+        Pin::new(&mut async_future).poll(&mut context),
+        Poll::Ready(_)
+    ));
+
+    // Completion relinquishes the bridge slot, so normal `then` registration can proceed.
+    producer.reset().unwrap();
+    let calls = Rc::new(Cell::new(0));
+    let calls_in_cb = Rc::clone(&calls);
+    producer
+        .then(-1.0, move |_| calls_in_cb.set(calls_in_cb.get() + 1))
+        .unwrap();
+    producer.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn then_callback_panic_is_contained() {
+    let (mut future, mut reactor) = make_future_with_reactor();
+    future
+        .then(-1.0, |_f: &mut BorrowedFluxFuture<'_>| {
+            panic!("intentional panic in then callback");
+        })
+        .unwrap();
+    future.fulfill(None::<Box<()>>).unwrap();
+    // A panic must not unwind across the C frames of the reactor
+    assert!(reactor.run(ReactorFlags::NOWAIT).is_ok());
 }
 
 // =========================================================================
@@ -203,6 +463,56 @@ fn get_aux_raw_returns_non_null_after_set() {
 fn get_aux_raw_nul_byte_key_returns_error() {
     let future = make_wait_all();
     assert!(future.get_aux_raw("bad\0key").is_err());
+}
+
+#[test]
+fn future_internal_aux_namespace_is_reserved_for_all_public_accessors() {
+    let (mut future, mut reactor) = make_future_with_reactor();
+    let calls = Rc::new(Cell::new(0));
+    let captured = Rc::clone(&calls);
+    future
+        .then(-1.0, move |_| captured.set(captured.get() + 1))
+        .unwrap();
+
+    for key in [
+        "flux.rust.future_init_callback",
+        "flux.rust.future_continuations",
+        "flux.rust.future_reactor",
+        "flux.rust.future_other_internal_key",
+        "flux::chained",
+        "flux::composite",
+        "flux::parent",
+    ] {
+        assert!(matches!(
+            future.set_aux(key, 42u32),
+            Err(FluxError::Logic(_))
+        ));
+        assert!(matches!(
+            future.get_aux::<u32>(key),
+            Err(FluxError::Logic(_))
+        ));
+        assert!(matches!(future.get_aux_raw(key), Err(FluxError::Logic(_))));
+    }
+    future.set_aux("flux.rustish.user", 42u32).unwrap();
+    assert_eq!(*future.get_aux::<u32>("flux.rustish.user").unwrap(), 42);
+    future.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn aux_destructor_panic_is_contained_on_replacement_and_destruction() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut future = make_wait_all();
+    future
+        .set_aux("user.panic", PanicOnDrop(drops.clone()))
+        .unwrap();
+    future
+        .set_aux("user.panic", PanicOnDrop(drops.clone()))
+        .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(future);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
 }
 
 // =========================================================================
@@ -274,8 +584,11 @@ fn get_flux_after_set_is_usable() {
 
 #[test]
 fn create_wait_all_empty_map_succeeds() {
-    assert!(create_wait_all_future::<Owned<flux_future_t>>(HashMap::new()).is_ok());
-    assert!(create_wait_all_future::<Borrowed<'_, flux_future_t>>(HashMap::new()).is_ok());
+    // SAFETY: empty collectives have no child callback targets.
+    assert!(unsafe { create_wait_all_future::<Owned<flux_future_t>>(HashMap::new()) }.is_ok());
+    assert!(
+        unsafe { create_wait_all_future::<Borrowed<'_, flux_future_t>>(HashMap::new()) }.is_ok()
+    );
 }
 
 #[test]
@@ -283,7 +596,7 @@ fn create_wait_all_with_one_child_succeeds() {
     let child = make_wait_all();
     let mut map = HashMap::new();
     map.insert("child".to_string(), child);
-    assert!(create_wait_all_future(map).is_ok());
+    assert!(unsafe { create_wait_all_future(map) }.is_ok());
 }
 
 #[test]
@@ -292,14 +605,14 @@ fn create_wait_all_with_multiple_children_succeeds() {
     map.insert("a".to_string(), make_wait_all());
     map.insert("b".to_string(), make_wait_all());
     map.insert("c".to_string(), make_wait_all());
-    assert!(create_wait_all_future(map).is_ok());
+    assert!(unsafe { create_wait_all_future(map) }.is_ok());
 }
 
 #[test]
 fn create_wait_all_nul_byte_child_name_returns_error() {
     let mut map = HashMap::new();
     map.insert("bad\0name".to_string(), make_wait_all());
-    assert!(create_wait_all_future(map).is_err());
+    assert!(unsafe { create_wait_all_future(map) }.is_err());
 }
 
 // =========================================================================
@@ -308,8 +621,11 @@ fn create_wait_all_nul_byte_child_name_returns_error() {
 
 #[test]
 fn create_wait_any_empty_map_succeeds() {
-    assert!(create_wait_any_future::<Owned<flux_future_t>>(HashMap::new()).is_ok());
-    assert!(create_wait_any_future::<Borrowed<'_, flux_future_t>>(HashMap::new()).is_ok());
+    // SAFETY: empty collectives have no child callback targets.
+    assert!(unsafe { create_wait_any_future::<Owned<flux_future_t>>(HashMap::new()) }.is_ok());
+    assert!(
+        unsafe { create_wait_any_future::<Borrowed<'_, flux_future_t>>(HashMap::new()) }.is_ok()
+    );
 }
 
 #[test]
@@ -317,14 +633,14 @@ fn create_wait_any_with_one_child_succeeds() {
     let child = make_wait_any();
     let mut map = HashMap::new();
     map.insert("child".to_string(), child);
-    assert!(create_wait_any_future(map).is_ok());
+    assert!(unsafe { create_wait_any_future(map) }.is_ok());
 }
 
 #[test]
 fn create_wait_any_nul_byte_child_name_returns_error() {
     let mut map = HashMap::new();
     map.insert("bad\0name".to_string(), make_wait_any());
-    assert!(create_wait_any_future(map).is_err());
+    assert!(unsafe { create_wait_any_future(map) }.is_err());
 }
 
 // =========================================================================
@@ -431,7 +747,8 @@ fn next_child_iterates_all_children() {
     let mut map = HashMap::new();
     map.insert("x".to_string(), make_wait_all());
     map.insert("y".to_string(), make_wait_all());
-    let future = create_wait_all_future(map).unwrap();
+    // SAFETY: the children remain owned by the collective for its complete lifetime.
+    let future = unsafe { create_wait_all_future(map).unwrap() };
 
     let first = future.first_child().unwrap();
     assert!(first.is_some());
@@ -587,6 +904,47 @@ fn fulfill_with_data_then_get_returns_nonnull() {
     assert!(!future.get().unwrap().is_null());
 }
 
+#[test]
+fn fulfilled_data_lives_until_last_future_reference_is_dropped() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut future = FluxFuture::new(|_| {}).unwrap();
+    future
+        .fulfill(Some(Box::new(DropCounter(drops.clone()))))
+        .unwrap();
+    let clone = future.clone();
+    drop(future);
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(clone);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fulfilled_data_destructor_panic_is_contained() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut future = FluxFuture::new(|_| {}).unwrap();
+    future
+        .fulfill(Some(Box::new(PanicOnDrop(drops.clone()))))
+        .unwrap();
+    drop(future);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn reset_drops_current_result_and_retains_queued_result() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut future = FluxFuture::new(|_| {}).unwrap();
+    future
+        .fulfill(Some(Box::new(DropCounter(drops.clone()))))
+        .unwrap();
+    future
+        .fulfill(Some(Box::new(DropCounter(drops.clone()))))
+        .unwrap();
+    future.reset().unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    drop(future);
+    assert_eq!(drops.load(Ordering::SeqCst), 2);
+}
+
 // =========================================================================
 // fulfill_error / check_error
 // =========================================================================
@@ -693,7 +1051,8 @@ fn continue_with_error_nul_byte_errstr_returns_error() {
 #[test]
 fn fulfill_with_succeeds() {
     let mut future = make_wait_all();
-    let other = make_wait_all();
+    let mut other = FluxFuture::new(|_| {}).unwrap();
+    other.fulfill(None::<Box<()>>).unwrap();
     assert!(future.fulfill_with(&other).is_ok());
 }
 
@@ -708,6 +1067,33 @@ fn fulfill_next_on_non_streaming_future_returns_false() {
     let mut future = make_wait_all();
     let result = future.fulfill_next(Box::new(42u32)).unwrap();
     assert!(!result);
+}
+
+#[test]
+fn fulfill_next_failure_does_not_leak_the_result() {
+    // Flux does not adopt the result when there is no next future to fulfill
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut future = make_wait_all();
+    let result = future.fulfill_next(Box::new(DropCounter(drops.clone())));
+    assert!(!result.unwrap());
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fulfill_next_success_transfers_result_and_contains_destructor_panic() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let (future, _reactor) = make_future_with_reactor();
+    let mut prev = future.clone();
+    // SAFETY: the predecessor has no surviving alias when the successor is dropped.
+    let next = unsafe { future.and_then(|_| {}) }.unwrap();
+    assert!(
+        prev.fulfill_next(Box::new(PanicOnDrop(drops.clone())))
+            .unwrap()
+    );
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(prev);
+    drop(next);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
 }
 
 // =========================================================================
@@ -727,4 +1113,320 @@ fn wait_for_zero_timeout_on_fulfilled_future_returns_true() {
     let mut future = make_wait_all();
     future.fulfill(Some(Box::new(42u32))).unwrap();
     assert!(future.wait_for(0.0).unwrap());
+}
+
+// =========================================================================
+// FluxFuture::and_then / or_then / chain / continue_with_future
+// =========================================================================
+
+#[test]
+fn and_then_runs_on_success_and_fulfills_next_future() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_cb = calls.clone();
+    let (future, mut reactor) = make_future_with_reactor();
+    let prev_ptr = future.c_future.as_mut_ptr();
+    // SAFETY: the returned successor is retained through callback execution.
+    let mut next = unsafe {
+        future.and_then(move |_prev: &mut BorrowedFluxFuture<'_>| {
+            calls_in_cb.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+    .unwrap();
+    next.then(-1.0, |_f: &mut BorrowedFluxFuture<'_>| {})
+        .unwrap();
+
+    // Fulfill the previous future through a second reference to it
+    unsafe { flux_future_incref(prev_ptr) };
+    let mut prev = unsafe { FluxFuture::from_ptr(prev_ptr) }.unwrap();
+    prev.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert!(next.check_error().is_ok());
+}
+
+#[test]
+fn and_then_is_skipped_on_error_and_error_propagates() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_cb = calls.clone();
+    let (future, mut reactor) = make_future_with_reactor();
+    let prev_ptr = future.c_future.as_mut_ptr();
+    // SAFETY: the returned successor is retained through callback execution.
+    let mut next = unsafe {
+        future.and_then(move |_prev: &mut BorrowedFluxFuture<'_>| {
+            calls_in_cb.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+    .unwrap();
+    next.then(-1.0, |_f: &mut BorrowedFluxFuture<'_>| {})
+        .unwrap();
+
+    unsafe { flux_future_incref(prev_ptr) };
+    let mut prev = unsafe { FluxFuture::from_ptr(prev_ptr) }.unwrap();
+    prev.fulfill_error(libc::EPROTO, Some("boom")).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert!(next.check_error().is_err());
+}
+
+#[test]
+fn or_then_runs_on_error() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_cb = calls.clone();
+    let (future, mut reactor) = make_future_with_reactor();
+    let prev_ptr = future.c_future.as_mut_ptr();
+    // SAFETY: the returned successor is retained through callback execution.
+    let mut next = unsafe {
+        future.or_then(move |_prev: &mut BorrowedFluxFuture<'_>| {
+            calls_in_cb.fetch_add(1, Ordering::SeqCst);
+        })
+    }
+    .unwrap();
+    next.then(-1.0, |_f: &mut BorrowedFluxFuture<'_>| {})
+        .unwrap();
+
+    unsafe { flux_future_incref(prev_ptr) };
+    let mut prev = unsafe { FluxFuture::from_ptr(prev_ptr) }.unwrap();
+    prev.fulfill_error(libc::EPROTO, None).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn chain_with_both_callbacks_shares_one_next_future_and_frees_each_closure_once() {
+    // Flux hands back the same "next" future when both and_then and or_then are used on one
+    // future. The old implementation wrapped that single reference twice (double free).
+    let drops = Arc::new(AtomicUsize::new(0));
+    let ok_guard = DropCounter(drops.clone());
+    let err_guard = DropCounter(drops.clone());
+    let (future, mut reactor) = make_future_with_reactor();
+    let prev_ptr = future.c_future.as_mut_ptr();
+    // SAFETY: the successor stays alive through callback dispatch; no predecessor alias survives
+    // after the callback reactor turn below.
+    let mut next = unsafe {
+        future.chain(
+            Some(Box::new(move |_p: &mut BorrowedFluxFuture<'_>| {
+                let _keep = &ok_guard;
+            })),
+            Some(Box::new(move |_p: &mut BorrowedFluxFuture<'_>| {
+                let _keep = &err_guard;
+            })),
+        )
+    }
+    .unwrap();
+    next.then(-1.0, |_f: &mut BorrowedFluxFuture<'_>| {})
+        .unwrap();
+
+    unsafe { flux_future_incref(prev_ptr) };
+    let mut prev = unsafe { FluxFuture::from_ptr(prev_ptr) }.unwrap();
+    prev.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+
+    drop(prev);
+    drop(next);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        2,
+        "each closure must be freed exactly once"
+    );
+}
+
+#[test]
+fn chain_closures_are_freed_when_the_chain_is_dropped_without_firing() {
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(drops.clone());
+    let (future, _reactor) = make_future_with_reactor();
+    // SAFETY: the predecessor is consumed and has no aliases; dropping the successor destroys
+    // both ends without leaving an independently-live predecessor callback target.
+    let next = unsafe {
+        future.and_then(move |_p: &mut BorrowedFluxFuture<'_>| {
+            let _keep = &guard;
+        })
+    }
+    .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(next);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "closure leaked because the chain was dropped before firing"
+    );
+}
+
+#[test]
+fn chain_without_callbacks_is_rejected_and_keeps_the_future_usable() {
+    let (future, _reactor) = make_future_with_reactor();
+    // SAFETY: no chain is installed because the call rejects the empty callback set.
+    assert!(unsafe { future.chain(None, None) }.is_err());
+}
+
+#[test]
+fn chain_rejects_future_with_active_async_bridge() {
+    let (future, mut reactor) = make_future_with_reactor();
+    let mut producer = future.clone();
+    let chain_alias = future.clone();
+    let mut async_future = AsyncFluxFuture::new(future).unwrap();
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(matches!(
+        Pin::new(&mut async_future).poll(&mut context),
+        Poll::Pending
+    ));
+
+    assert!(matches!(
+        unsafe { chain_alias.and_then(|_| {}) },
+        Err(FluxError::Logic(_))
+    ));
+    producer.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert!(matches!(
+        Pin::new(&mut async_future).poll(&mut context),
+        Poll::Ready(_)
+    ));
+}
+
+#[test]
+fn async_bridge_and_then_reject_a_future_already_claimed_by_chain() {
+    let (future, _reactor) = make_future_with_reactor();
+    let alias = future.clone();
+    let mut then_alias = future.clone();
+    // SAFETY: the predecessor has no surviving alias when the successor is dropped.
+    let next = unsafe { future.and_then(|_| {}) }.unwrap();
+
+    assert!(matches!(
+        AsyncFluxFuture::new(alias),
+        Err(FluxError::Logic(_))
+    ));
+    assert!(matches!(
+        then_alias.then(-1.0, |_| {}),
+        Err(FluxError::Logic(_))
+    ));
+    assert!(next.check_error().is_ok());
+}
+
+#[test]
+fn collective_child_rejects_active_async_bridge() {
+    let (future, _reactor) = make_future_with_reactor();
+    let child_alias = future.clone();
+    let async_future = AsyncFluxFuture::new(future).unwrap();
+    let mut children = HashMap::new();
+    children.insert("child".to_string(), child_alias);
+
+    assert!(matches!(
+        unsafe { create_wait_all_future(children) },
+        Err(FluxError::Logic(_))
+    ));
+    drop(async_future);
+}
+
+#[test]
+fn async_bridge_rejects_collective_child_future() {
+    let child = make_wait_all();
+    let child_alias = child.clone();
+    let mut children = HashMap::new();
+    children.insert("child".to_string(), child);
+    let collective = unsafe { create_wait_all_future(children).unwrap() };
+
+    assert!(matches!(
+        AsyncFluxFuture::new(child_alias.clone()),
+        Err(FluxError::Logic(_))
+    ));
+    drop(child_alias);
+    drop(collective);
+}
+
+#[test]
+fn fulfilled_with_future_inherits_chain_marker_and_rejects_aliasing_chain() {
+    let (mut source, _reactor) = make_future_with_reactor();
+    let (mut follower, _other_reactor) = make_future_with_reactor();
+    source.fulfill(None::<Box<()>>).unwrap();
+    // `fulfill_with` requires an already-fulfilled source. Keep an alias only through this
+    // rejection check; it is dropped before the source successor below.
+    let source_alias = source.clone();
+    // SAFETY: the source successor is retained and the alias is dropped before it.
+    let source_next = unsafe { source.and_then(|_| {}) }.unwrap();
+    follower.fulfill_with(&source_alias).unwrap();
+
+    // Flux exposes the source's `flux::chained` marker through this fulfilled-with future.
+    // Chaining the follower must be rejected rather than reusing the source's raw successor.
+    assert!(matches!(
+        unsafe { follower.and_then(|_| {}) },
+        Err(FluxError::Logic(_))
+    ));
+    assert!(source_next.check_error().is_ok());
+    drop(source_alias);
+}
+
+#[test]
+fn chain_rejects_a_second_claim_through_a_future_clone() {
+    let (future, _reactor) = make_future_with_reactor();
+    let second_reference = future.clone();
+    // SAFETY: the predecessor has no surviving alias when the successor is dropped.
+    let next = unsafe { future.and_then(|_| {}) }.unwrap();
+
+    assert!(matches!(
+        unsafe { second_reference.clone().and_then(|_| {}) },
+        Err(FluxError::Logic(_))
+    ));
+    drop(second_reference);
+    // Rejecting another chain must not damage the first chain's successor.
+    assert!(next.check_error().is_ok());
+}
+
+#[test]
+fn continue_with_future_fulfills_next_with_the_intermediate_result() {
+    let (future, mut reactor) = make_future_with_reactor();
+    let prev_ptr = future.c_future.as_mut_ptr();
+    let reactor_for_cb = reactor.clone();
+    let successor_keepalive = Rc::new(RefCell::new(None));
+    let successor_keepalive_in_cb = Rc::clone(&successor_keepalive);
+    // SAFETY: the successor is retained until after both reactor turns complete.
+    let mut next = unsafe {
+        future.and_then(move |prev: &mut BorrowedFluxFuture<'_>| {
+            // Create an intermediate future that is already fulfilled, and continue with it.
+            // Keep another reference until Flux has run the raw-successor callback.
+            let mut intermediate = FluxFuture::new(|_| {}).unwrap();
+            intermediate.set_reactor(&reactor_for_cb).unwrap();
+            intermediate
+                .fulfill_error(libc::ENOENT, Some("from intermediate"))
+                .unwrap();
+            *successor_keepalive_in_cb.borrow_mut() = Some(intermediate.clone());
+            // SAFETY: `next` is retained until Flux invokes the raw-successor callback, and
+            // this intermediate has no registered continuation slot.
+            prev.continue_with_future(intermediate).unwrap();
+        })
+    }
+    .unwrap();
+    next.then(-1.0, |_f: &mut BorrowedFluxFuture<'_>| {})
+        .unwrap();
+
+    unsafe { flux_future_incref(prev_ptr) };
+    let mut prev = unsafe { FluxFuture::from_ptr(prev_ptr) }.unwrap();
+    prev.fulfill(None::<Box<()>>).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+
+    assert!(next.check_error().is_err());
+    drop(successor_keepalive.borrow_mut().take());
+}
+
+#[test]
+fn then_callback_panic_with_handle_backed_future_is_contained() {
+    // With a handle associated, the panic is reported through `flux_log_error` on that
+    // handle instead of stderr. The important property is that it is still contained.
+    with_handle(|h| {
+        let mut reactor = h.get_reactor().unwrap().to_owned().unwrap();
+        let mut future = FluxFuture::new(|_| {}).unwrap();
+        future.set_reactor(&reactor).unwrap();
+        future.set_flux(h);
+        future
+            .then(-1.0, |_f: &mut BorrowedFluxFuture<'_>| {
+                panic!("intentional panic with a handle");
+            })
+            .unwrap();
+        future.fulfill(None::<Box<()>>).unwrap();
+        assert!(reactor.run(ReactorFlags::NOWAIT).is_ok());
+    });
 }

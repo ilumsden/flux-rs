@@ -72,8 +72,8 @@ fn base_uri_new_populates_query_dict_multiple_values_for_same_key() {
     let uri = BaseUri::new("local:///run/flux/local?key=a&key=b").unwrap();
     let values = uri.query_dict.get("key").unwrap();
     assert_eq!(values.len(), 2);
-    assert!(values.contains(&"a".to_string()));
-    assert!(values.contains(&"b".to_string()));
+    assert!(values.iter().any(|v| v == "a"));
+    assert!(values.iter().any(|v| v == "b"));
 }
 
 #[test]

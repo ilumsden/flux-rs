@@ -295,6 +295,89 @@ fn set_aux_overwrites_previous_value_for_same_key() {
     assert_eq!(*retrieved, 2u32);
 }
 
+#[test]
+fn private_aux_keys_cannot_be_read_or_replaced() {
+    use flux_sys::core::flux_aux_get;
+
+    let mut h = open_fresh();
+    h.set_comms_error_handler(|_| 0).unwrap();
+    let reactor = Reactor::new().unwrap();
+    h.set_reactor(&reactor).unwrap();
+    let mut clone = h.try_clone().unwrap();
+
+    for (handle, name) in [
+        (&mut h, c"flux.rust.handle_comm_err_handlers"),
+        (&mut clone, c"flux.rust.handle_root"),
+    ] {
+        let before = unsafe { flux_aux_get(handle.as_mut_ptr(), name.as_ptr()) };
+        assert!(!before.is_null());
+        let name = name.to_str().unwrap();
+        assert!(matches!(
+            handle.get_aux::<u32>(name),
+            Err(FluxError::Logic(_))
+        ));
+        assert!(matches!(handle.get_aux_raw(name), Err(FluxError::Logic(_))));
+        assert!(matches!(
+            handle.set_aux(name, 42u32),
+            Err(FluxError::Logic(_))
+        ));
+        let c_name = std::ffi::CString::new(name).unwrap();
+        assert_eq!(
+            unsafe { flux_aux_get(handle.as_mut_ptr(), c_name.as_ptr()) },
+            before
+        );
+    }
+
+    let reactor_key = c"flux.rust.handle_reactor";
+    let before = unsafe { flux_aux_get(h.as_mut_ptr(), reactor_key.as_ptr()) };
+    assert!(!before.is_null());
+    assert!(matches!(
+        h.get_aux::<u32>("flux.rust.handle_reactor"),
+        Err(FluxError::Logic(_))
+    ));
+    assert!(matches!(
+        h.get_aux_raw("flux.rust.handle_reactor"),
+        Err(FluxError::Logic(_))
+    ));
+    assert!(matches!(
+        h.set_aux("flux.rust.handle_reactor", 42u32),
+        Err(FluxError::Logic(_))
+    ));
+    assert_eq!(
+        unsafe { flux_aux_get(h.as_mut_ptr(), reactor_key.as_ptr()) },
+        before
+    );
+    drop(reactor);
+    assert!(h.get_reactor().unwrap().now().is_ok());
+
+    // Even future and currently absent private names are reserved.
+    for name in ["flux.rust.", "flux.rust.future"] {
+        assert!(matches!(h.set_aux(name, 1u32), Err(FluxError::Logic(_))));
+        assert!(matches!(h.get_aux::<u32>(name), Err(FluxError::Logic(_))));
+        assert!(matches!(h.get_aux_raw(name), Err(FluxError::Logic(_))));
+    }
+}
+
+#[test]
+fn public_aux_names_and_foreign_raw_pointers_remain_accessible() {
+    let mut h = open_fresh();
+    for name in ["flux.rust", "flux.rusty.key", "app.flux.rust.key"] {
+        h.set_aux(name, 42u32).unwrap();
+        assert_eq!(*h.get_aux::<u32>(name).unwrap(), 42);
+        assert!(!h.get_aux_raw(name).unwrap().is_null());
+    }
+
+    // Module code uses get_aux_raw for foreign data under `flux::name`.
+    let mut foreign = 123u32;
+    let ptr = (&mut foreign as *mut u32).cast();
+    assert_eq!(
+        unsafe { flux_sys::core::flux_aux_set(h.as_mut_ptr(), c"flux::name".as_ptr(), ptr, None) },
+        0
+    );
+    assert_eq!(h.get_aux_raw("flux::name").unwrap(), ptr);
+    drop(h);
+}
+
 // =========================================================================
 // get_reactor / set_reactor
 // =========================================================================
@@ -732,4 +815,138 @@ fn respond_raw_error_with_nul_byte_errmsg_returns_error() {
                 .is_err()
         );
     });
+}
+
+// =========================================================================
+// Ownership of the comms error handler and of the reactor reference
+//
+// Flux stores the comms error callback on the root handle (the one all `flux_clone`s derive
+// from), not on the clone it was set through, so the closure must live as long as that root.
+// =========================================================================
+
+mod callback_ownership {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use crate::flux_ptr_management::AsFluxPtr;
+    use crate::handle::{FluxHandle, HandleFlags};
+    use crate::reactor::Reactor;
+
+    struct DropCounter(Arc<AtomicUsize>);
+
+    impl Drop for DropCounter {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    fn fresh() -> FluxHandle {
+        FluxHandle::new_from_str_uri("", HandleFlags::NONE).unwrap()
+    }
+
+    #[test]
+    fn handler_closure_is_freed_exactly_once_when_the_handle_is_destroyed() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = DropCounter(drops.clone());
+        let mut handle = fresh();
+        handle
+            .set_comms_error_handler(move |_| {
+                let _keep = &guard;
+                0
+            })
+            .unwrap();
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(handle);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn handler_installed_through_a_clone_lives_as_long_as_the_root_handle() {
+        // Flux records the callback on the root handle. If the closure were tied to the clone
+        // that installed it, dropping the clone would free it while the root still points at it.
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = DropCounter(drops.clone());
+        let root = fresh();
+        {
+            let mut clone = root.try_clone().unwrap();
+            clone
+                .set_comms_error_handler(move |_| {
+                    let _keep = &guard;
+                    0
+                })
+                .unwrap();
+            // `clone` is dropped here
+        }
+        assert_eq!(
+            drops.load(Ordering::SeqCst),
+            0,
+            "closure was freed while the root handle still refers to it"
+        );
+        drop(root);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn replaced_handler_is_kept_until_the_handle_is_destroyed() {
+        // A handler can be replaced from inside itself, so the old closure cannot be freed
+        // at the moment of replacement.
+        let first_drops = Arc::new(AtomicUsize::new(0));
+        let second_drops = Arc::new(AtomicUsize::new(0));
+        let first = DropCounter(first_drops.clone());
+        let second = DropCounter(second_drops.clone());
+        let mut handle = fresh();
+        handle
+            .set_comms_error_handler(move |_| {
+                let _keep = &first;
+                0
+            })
+            .unwrap();
+        handle
+            .set_comms_error_handler(move |_| {
+                let _keep = &second;
+                0
+            })
+            .unwrap();
+        assert_eq!(first_drops.load(Ordering::SeqCst), 0);
+        assert_eq!(second_drops.load(Ordering::SeqCst), 0);
+        drop(handle);
+        assert_eq!(first_drops.load(Ordering::SeqCst), 1);
+        assert_eq!(second_drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn handler_can_be_installed_on_a_clone_of_a_clone() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let guard = DropCounter(drops.clone());
+        let root = fresh();
+        let clone = root.try_clone().unwrap();
+        let mut grandchild = clone.try_clone().unwrap();
+        grandchild
+            .set_comms_error_handler(move |_| {
+                let _keep = &guard;
+                0
+            })
+            .unwrap();
+        drop(grandchild);
+        drop(clone);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(root);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn reactor_set_on_a_handle_outlives_the_wrapper_that_set_it() {
+        // The handle stores only a raw pointer to the reactor. The reference that keeps it
+        // alive must belong to the C handle, not to the short-lived wrapper that set it.
+        let reactor = Reactor::new().unwrap();
+        let raw = {
+            let mut handle = fresh();
+            handle.set_reactor(&reactor).unwrap();
+            handle.to_owned().unwrap()
+        };
+        drop(reactor);
+        // The reactor must still be alive here: asking for it must not touch freed memory
+        let still_there = raw.get_reactor().unwrap();
+        assert!(!still_there.as_mut_ptr().is_null());
+    }
 }

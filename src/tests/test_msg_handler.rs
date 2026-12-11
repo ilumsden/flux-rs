@@ -53,12 +53,12 @@ fn new_with_matchtag_succeeds() {
 }
 
 #[test]
-fn new_stores_callback_in_cb_box() {
+fn new_keeps_the_callback_cell_alive_with_the_handler() {
     with_handle(|h| {
         let handler = make_handler(h);
         assert!(
-            handler._cb_box.is_some(),
-            "MsgHandler::new should store the callback in _cb_box"
+            handler._cell.is_some(),
+            "MsgHandler::new should keep a reference to the callback state"
         );
     });
 }
@@ -195,14 +195,14 @@ fn borrow_ptr_produces_non_owning_handler() {
 }
 
 #[test]
-fn borrow_ptr_has_no_cb_box() {
+fn borrow_ptr_does_not_own_callback_state() {
     with_handle(|h| {
         let handler = make_handler(h);
         let ptr = handler.as_mut_ptr();
         let borrowed = unsafe { MsgHandler::borrow_ptr(ptr) }.unwrap();
         assert!(
-            borrowed._cb_box.is_none(),
-            "borrow_ptr should produce a MsgHandler with no _cb_box"
+            borrowed._cell.is_none(),
+            "a borrowed handler must not own the callback state"
         );
     });
 }
@@ -366,10 +366,250 @@ fn add_handler_vec_handlers_are_started() {
 // =========================================================================
 // Callback invocation
 // =========================================================================
-// Note: end-to-end callback invocation (verifying that msg_handler_trampoline
-// correctly dispatches a received message to the Rust closure) requires a
-// live send/receive cycle through a running reactor. This is integration-test
-// territory and is better covered through higher-level service tests once
-// src/rpc.rs is available. The trampoline's pointer-casting and
-// reference-counting logic is exercised indirectly by any test that creates
-// a handler and runs the reactor.
+// Exercise both direct trampoline dispatch and real requests through the reactor.
+
+// =========================================================================
+// Callback ownership
+//
+// Flux holds a raw pointer to the callback state for as long as the handler is
+// registered, and a callback can run any number of times. These tests deliver real
+// requests through the handle's own message queue and drive the reactor.
+// =========================================================================
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::handle::HandleFlags;
+use crate::msg::Message;
+use crate::reactor::{Reactor, ReactorFlags};
+use crate::request::Request;
+
+/// Increments a shared counter when dropped, to observe when a closure is freed.
+struct DropCounter(Arc<AtomicUsize>);
+
+impl Drop for DropCounter {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A private handle (with its own reactor) so that tests can drive its queue without
+/// interfering with the shared handle used by other tests.
+fn private_handle() -> (FluxHandle, Reactor) {
+    let mut handle = FluxHandle::new_from_str_uri("", HandleFlags::NONE).unwrap();
+    let reactor = Reactor::new().unwrap();
+    handle.set_reactor(&reactor).unwrap();
+    (handle, reactor)
+}
+
+/// Deliver a request for `topic` to `handle`'s own dispatcher.
+fn deliver_request(handle: &FluxHandle, topic: &str) {
+    let mut req = Request::encode(topic, b"").unwrap();
+    req.msg
+        .set_cred(
+            unsafe { libc::getuid() },
+            crate::msg::MessageRolemask::OWNER,
+        )
+        .unwrap();
+    handle
+        .requeue(Message::from(req), HandleFlags::from_bits_retain(2))
+        .unwrap();
+}
+
+fn request_matcher(topic: &str) -> MessageMatch {
+    MessageMatch::new(Some(MessageType::REQUEST), None, Some(topic)).unwrap()
+}
+
+#[test]
+fn callback_receives_borrowed_message_and_can_explicitly_retain_it() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let (handle, _reactor) = private_handle();
+    let saved = Rc::new(RefCell::new(None));
+    let saved_in_cb = saved.clone();
+    let handler = MsgHandler::new(
+        &handle,
+        request_matcher("own.test"),
+        Box::new(move |_, _, msg| {
+            *saved_in_cb.borrow_mut() = Some((
+                msg.c_msg.is_owned(),
+                msg.to_owned(),
+                msg.try_clone().unwrap(),
+            ));
+        }),
+    )
+    .unwrap();
+    let mut msg = Message::new(MessageType::REQUEST).unwrap();
+    msg.set_topic("own.test").unwrap();
+    msg.set_payload(b"payload").unwrap();
+    let original_ptr = msg.as_mut_ptr();
+    crate::msg_handler::msg_handler_trampoline(
+        handle.as_mut_ptr(),
+        handler.as_mut_ptr(),
+        original_ptr,
+        handler._cell.as_ref().unwrap().as_arg(),
+    );
+    let (was_owned, retained, copied) = saved.borrow_mut().take().unwrap();
+    assert!(!was_owned);
+    assert_eq!(retained.as_mut_ptr(), original_ptr);
+    assert_ne!(copied.as_mut_ptr(), original_ptr);
+    drop(msg);
+    assert_eq!(retained.get_payload().unwrap(), b"payload");
+    assert_eq!(copied.get_payload().unwrap(), b"payload");
+}
+
+#[test]
+fn callback_runs_once_per_matching_message() {
+    let (handle, mut reactor) = private_handle();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_cb = calls.clone();
+    let mut handler = MsgHandler::new(
+        &handle,
+        request_matcher("own.test"),
+        Box::new(move |_, _, _| {
+            calls_in_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
+    handler.allow_rolemask(MessageRolemask::OWNER);
+    handler.start();
+
+    for expected in 1..=3 {
+        deliver_request(&handle, "own.test");
+        reactor.run(ReactorFlags::NOWAIT).unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), expected);
+    }
+}
+
+#[test]
+fn callback_state_is_freed_exactly_once_with_the_handler() {
+    let (handle, mut reactor) = private_handle();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(drops.clone());
+    let mut handler = MsgHandler::new(
+        &handle,
+        request_matcher("own.test"),
+        Box::new(move |_, _, _| {
+            let _keep = &guard;
+        }),
+    )
+    .unwrap();
+    handler.start();
+    deliver_request(&handle, "own.test");
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 0);
+    drop(handler);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn handler_may_be_destroyed_by_its_own_callback() {
+    // A request handler that releases the last owner of its handler while it is still
+    // executing. C frees the handler immediately, so the closure it is running must be
+    // kept alive by the trampoline rather than by the (now destroyed) wrapper.
+    let (handle, mut reactor) = private_handle();
+    let drops = Arc::new(AtomicUsize::new(0));
+    let guard = DropCounter(drops.clone());
+    let after_drop = Arc::new(AtomicUsize::new(0));
+    let after_drop_in_cb = after_drop.clone();
+
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let slot: Rc<RefCell<Option<MsgHandler>>> = Rc::new(RefCell::new(None));
+    let slot_in_cb = slot.clone();
+    let mut handler = MsgHandler::new(
+        &handle,
+        request_matcher("own.test"),
+        Box::new(move |_, mut borrowed_handler, _| {
+            // Destroy the handler that is currently running this closure
+            drop(slot_in_cb.borrow_mut().take());
+            // Safe methods on the callback's borrowed wrapper must not touch the freed C
+            // handler after its last owner is gone.
+            borrowed_handler.start();
+            borrowed_handler.stop();
+            borrowed_handler.allow_rolemask(MessageRolemask::OWNER);
+            borrowed_handler.deny_rolemask(MessageRolemask::OWNER);
+            assert!(borrowed_handler.as_mut_ptr().is_null());
+            // The captured state must still be usable after that
+            let _keep = &guard;
+            after_drop_in_cb.fetch_add(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
+    handler.allow_rolemask(MessageRolemask::OWNER);
+    handler.start();
+    *slot.borrow_mut() = Some(handler);
+
+    deliver_request(&handle, "own.test");
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+
+    assert_eq!(after_drop.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        drops.load(Ordering::SeqCst),
+        1,
+        "the closure must be freed once, after the invocation that destroyed it"
+    );
+}
+
+#[test]
+fn panic_in_callback_is_contained_and_handler_keeps_working() {
+    let (handle, mut reactor) = private_handle();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_cb = calls.clone();
+    let mut handler = MsgHandler::new(
+        &handle,
+        request_matcher("own.test"),
+        Box::new(move |_, _, _| {
+            if calls_in_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+                panic!("intentional panic in message handler");
+            }
+        }),
+    )
+    .unwrap();
+    handler.allow_rolemask(MessageRolemask::OWNER);
+    handler.start();
+
+    deliver_request(&handle, "own.test");
+    assert!(reactor.run(ReactorFlags::NOWAIT).is_ok());
+    deliver_request(&handle, "own.test");
+    assert!(reactor.run(ReactorFlags::NOWAIT).is_ok());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn reentrant_invocation_is_refused_instead_of_aliasing_the_closure() {
+    // If the callback runs the reactor and the same handler matches again, a second `&mut`
+    // to the closure would be undefined behavior. The message is dropped and logged instead.
+    let (handle, reactor) = private_handle();
+    let depth = Arc::new(AtomicUsize::new(0));
+    let max_depth = Arc::new(AtomicUsize::new(0));
+    let (depth_in_cb, max_depth_in_cb) = (depth.clone(), max_depth.clone());
+    let handle_in_cb = handle.clone();
+    let mut reactor_in_cb = reactor.clone();
+    let mut handler = MsgHandler::new(
+        &handle,
+        request_matcher("own.test"),
+        Box::new(move |_, _, _| {
+            let now = depth_in_cb.fetch_add(1, Ordering::SeqCst) + 1;
+            max_depth_in_cb.fetch_max(now, Ordering::SeqCst);
+            // Queue another matching request and run the reactor from inside the callback
+            deliver_request(&handle_in_cb, "own.test");
+            let _ = reactor_in_cb.run(ReactorFlags::NOWAIT);
+            depth_in_cb.fetch_sub(1, Ordering::SeqCst);
+        }),
+    )
+    .unwrap();
+    handler.allow_rolemask(MessageRolemask::OWNER);
+    handler.start();
+
+    deliver_request(&handle, "own.test");
+    let mut reactor = reactor;
+    reactor.run(ReactorFlags::NOWAIT).unwrap();
+    assert_eq!(
+        max_depth.load(Ordering::SeqCst),
+        1,
+        "the callback must never run nested inside itself"
+    );
+}

@@ -26,8 +26,8 @@ chrono = "0.4"
 url = "2.5"
 indexmap = "2.14.0"
 convert_case = "0.12"
-parking_lot = "0.12"
 nix = { version = "0.31", features = ["fs"] }
+async-channel = "2"
 tokio = { version = "1", optional = true, features = [
     "net",
     "rt",
@@ -36,14 +36,25 @@ tokio = { version = "1", optional = true, features = [
 ] }
 tokio-util = { version = "0.7", optional = true, features = ["rt"] }
 smol = { version = "2", optional = true }
-async-io = { version = "2", optional = true }
+
+[dev-dependencies]
+parking_lot = "0.12"
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
 
 [features]
 default = []
 tokio = ["dep:tokio", "dep:tokio-util"]
-smol = ["dep:smol", "dep:async-io"]
+smol = ["dep:smol"]
 # Enable the 'jobtap' feature on flux-sys when this crate's 'jobtap' feature is enabled
 jobtap = ["flux-sys/jobtap"]
+
+[[test]]
+name = "async_driver"
+required-features = ["tokio"]
+
+[[test]]
+name = "async_driver_smol"
+required-features = ["smol"]
 
 [package.metadata.llvm-cov]
 ignore-filename-regex = [

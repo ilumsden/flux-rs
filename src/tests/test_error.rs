@@ -170,7 +170,7 @@ fn to_errno_with_flux_log_returns_same_value_as_to_errno() {
 fn set_errno_none_sets_correct_value() {
     let flux_err = FluxError::System("test", io::Error::from_raw_os_error(libc::ENOENT));
     flux_err.set_errno(None);
-    let actual = unsafe { *libc::__errno_location() };
+    let actual = errno::errno().0;
     assert_eq!(actual, libc::ENOENT);
 }
 
@@ -179,7 +179,7 @@ fn set_errno_with_handle_sets_correct_value() {
     with_handle(|handle| {
         let flux_err = FluxError::System("test", io::Error::from_raw_os_error(libc::EACCES));
         flux_err.set_errno(Some(handle));
-        let actual = unsafe { *libc::__errno_location() };
+        let actual = errno::errno().0;
         assert_eq!(actual, libc::EACCES);
     });
 }
@@ -188,7 +188,7 @@ fn set_errno_with_handle_sets_correct_value() {
 fn set_errno_logic_error_sets_einval() {
     let flux_err = FluxError::Logic("bad state".to_string());
     flux_err.set_errno(None);
-    let actual = unsafe { *libc::__errno_location() };
+    let actual = errno::errno().0;
     assert_eq!(actual, libc::EINVAL);
 }
 
@@ -209,7 +209,7 @@ fn to_flux_rc_err_returns_minus_one_and_sets_errno() {
         io::Error::from_raw_os_error(libc::ENOENT),
     ));
     let rc = to_flux_rc(result, None);
-    let actual_errno = unsafe { *libc::__errno_location() };
+    let actual_errno = errno::errno().0;
     assert_eq!(rc, -1);
     assert_eq!(actual_errno, libc::ENOENT);
 }
@@ -222,7 +222,7 @@ fn to_flux_rc_err_with_handle_returns_minus_one_and_sets_errno() {
             io::Error::from_raw_os_error(libc::EPERM),
         ));
         let rc = to_flux_rc(result, Some(handle));
-        let actual_errno = unsafe { *libc::__errno_location() };
+        let actual_errno = errno::errno().0;
         assert_eq!(rc, -1);
         assert_eq!(actual_errno, libc::EPERM);
     });
@@ -246,7 +246,7 @@ fn check_rc_positive_is_ok() {
 #[test]
 fn check_rc_minus_one_captures_errno() {
     // Set a known errno value before calling so the assertion is reliable.
-    unsafe { *libc::__errno_location() = libc::ENOENT };
+    errno::set_errno(errno::Errno(libc::ENOENT));
     let result = FluxReturnType::check_flux_return(-1, "test");
     assert!(result.is_err());
     match result {
@@ -277,7 +277,7 @@ fn check_ptr_non_null_returns_same_pointer() {
 
 #[test]
 fn check_ptr_null_captures_errno() {
-    unsafe { *libc::__errno_location() = libc::ENOMEM };
+    errno::set_errno(errno::Errno(libc::ENOMEM));
     let result = FluxReturnType::check_flux_return(std::ptr::null_mut::<i32>(), "test");
     assert!(result.is_err());
     match result {

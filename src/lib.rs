@@ -1,6 +1,7 @@
 #![allow(clippy::uninlined_format_args)]
 
 pub mod async_driver;
+pub(crate) mod callback_store;
 pub mod duration;
 pub mod error;
 pub mod flux_ptr_management;

@@ -234,7 +234,7 @@ fn new_control_message_succeeds() {
 #[test]
 fn try_clone_without_payload_preserves_topic() {
     let msg = make_request();
-    let clone = msg.try_clone(false).unwrap();
+    let clone = msg.try_clone_with_payload(false).unwrap();
     assert_eq!(clone.get_topic().unwrap(), "test.topic");
 }
 
@@ -242,7 +242,7 @@ fn try_clone_without_payload_preserves_topic() {
 fn try_clone_with_payload_true_copies_payload() {
     let mut msg = make_request();
     msg.set_payload(b"hello").unwrap();
-    let clone = msg.try_clone(true).unwrap();
+    let clone = msg.try_clone_with_payload(true).unwrap();
     assert_eq!(clone.get_payload().unwrap(), b"hello");
 }
 
@@ -250,8 +250,34 @@ fn try_clone_with_payload_true_copies_payload() {
 fn try_clone_with_payload_false_excludes_payload() {
     let mut msg = make_request();
     msg.set_payload(b"hello").unwrap();
-    let clone = msg.try_clone(false).unwrap();
+    let clone = msg.try_clone_with_payload(false).unwrap();
     assert!(!clone.has_payload());
+}
+
+#[test]
+fn try_clone_and_try_from_copy_payload_independently() {
+    let mut msg = make_request();
+    msg.set_payload(b"original").unwrap();
+    let mut clone = msg.try_clone().unwrap();
+    let converted = Message::try_from(&msg).unwrap();
+    assert_ne!(msg.as_mut_ptr(), clone.as_mut_ptr());
+    assert_ne!(msg.as_mut_ptr(), converted.as_mut_ptr());
+    clone.set_payload(b"changed").unwrap();
+    msg.set_payload(b"new original").unwrap();
+    assert_eq!(clone.get_payload().unwrap(), b"changed");
+    assert_eq!(converted.get_payload().unwrap(), b"original");
+}
+
+#[test]
+fn clone_and_to_owned_retain_same_message() {
+    let msg = make_request();
+    let clone = msg.clone();
+    let retained = msg.to_owned();
+    assert_eq!(msg.as_mut_ptr(), clone.as_mut_ptr());
+    assert_eq!(msg.as_mut_ptr(), retained.as_mut_ptr());
+    drop(msg);
+    drop(clone);
+    assert_eq!(retained.get_topic().unwrap(), "test.topic");
 }
 
 // =========================================================================
@@ -466,7 +492,23 @@ fn set_payload_serializable_and_get_payload_deserializable_round_trip() {
 fn set_string_and_get_string_round_trip() {
     let mut msg = Message::new(MessageType::REQUEST).unwrap();
     msg.set_string("hello flux").unwrap();
-    assert_eq!(msg.get_string().unwrap(), "hello flux");
+    assert_eq!(msg.get_string().unwrap(), Some("hello flux"));
+}
+
+#[test]
+fn replacing_string_with_shorter_value_has_exact_length() {
+    let mut msg = make_request();
+    msg.set_string("a longer string").unwrap();
+    msg.set_string("short").unwrap();
+    assert_eq!(msg.get_string().unwrap(), Some("short"));
+    assert_eq!(msg.get_payload().unwrap(), b"short\0");
+}
+
+#[test]
+fn get_string_without_payload_returns_none() {
+    // A message with no payload must not produce a &str from a NULL pointer
+    let msg = Message::new(MessageType::REQUEST).unwrap();
+    assert_eq!(msg.get_string().unwrap(), None);
 }
 
 #[test]

@@ -237,30 +237,26 @@ fn into_raw_returns_non_null_and_suppresses_destructor() {
 
 #[test]
 fn reactor_thread_new_succeeds() {
-    let reactor = make_reactor();
-    let _thread = FluxReactorThread::new(reactor);
+    let _thread = FluxReactorThread::new();
     // Construction must not panic.
 }
 
 #[test]
 fn reactor_thread_stop_without_spawn_succeeds() {
-    let reactor = make_reactor();
-    let mut thread = FluxReactorThread::new(reactor);
+    let mut thread = FluxReactorThread::new();
     assert!(thread.stop().is_ok());
 }
 
 #[test]
 fn reactor_thread_spawn_then_stop_succeeds() {
-    let reactor = make_reactor();
-    let mut thread = FluxReactorThread::new(reactor);
+    let mut thread = FluxReactorThread::new();
     thread.spawn().unwrap();
     assert!(thread.stop().is_ok());
 }
 
 #[test]
 fn reactor_thread_spawn_then_stop_twice_is_idempotent() {
-    let reactor = make_reactor();
-    let mut thread = FluxReactorThread::new(reactor);
+    let mut thread = FluxReactorThread::new();
     thread.spawn().unwrap();
     thread.stop().unwrap();
     // Second stop should be a safe no-op since handle is already None.
@@ -269,8 +265,166 @@ fn reactor_thread_spawn_then_stop_twice_is_idempotent() {
 
 #[test]
 fn reactor_thread_drop_does_not_panic() {
-    let reactor = make_reactor();
-    let mut thread = FluxReactorThread::new(reactor);
+    let mut thread = FluxReactorThread::new();
     thread.spawn().unwrap();
     // Drop fires stop() internally — must not panic.
+}
+
+#[test]
+fn reactor_thread_rejects_duplicate_spawn_and_can_restart() {
+    let mut thread = FluxReactorThread::new();
+    thread.spawn().unwrap();
+    assert!(thread.spawn().is_err());
+    thread.stop().unwrap();
+    thread.spawn().unwrap();
+    thread.stop().unwrap();
+}
+
+#[test]
+fn reactor_thread_setup_and_state_drop_on_worker() {
+    use std::sync::mpsc;
+
+    struct State(mpsc::Sender<std::thread::ThreadId>);
+    impl Drop for State {
+        fn drop(&mut self) {
+            self.0.send(std::thread::current().id()).unwrap();
+        }
+    }
+
+    let (tx, rx) = mpsc::channel();
+    let caller = std::thread::current().id();
+    let mut thread = FluxReactorThread::new();
+    thread
+        .spawn_with(move |_| {
+            tx.send(std::thread::current().id()).unwrap();
+            Ok(State(tx))
+        })
+        .unwrap();
+    let worker = rx.recv().unwrap();
+    assert_ne!(caller, worker);
+    thread.stop().unwrap();
+    assert_eq!(worker, rx.recv().unwrap());
+}
+
+#[test]
+fn reactor_thread_propagates_setup_errors_and_panics() {
+    use crate::error::FluxError;
+
+    let mut thread = FluxReactorThread::new();
+    let result = thread.spawn_with(|_| -> crate::error::Result<()> {
+        Err(FluxError::Logic("setup failed".to_string()))
+    });
+    assert!(result.unwrap_err().to_string().contains("setup failed"));
+    let result = thread.spawn_with(|_| -> crate::error::Result<()> {
+        panic!("worker panic");
+    });
+    assert!(result.unwrap_err().to_string().contains("panicked"));
+    thread.spawn().unwrap();
+    thread.stop().unwrap();
+}
+
+#[test]
+fn reactor_thread_stop_reports_worker_panic() {
+    struct PanicOnDrop;
+    impl Drop for PanicOnDrop {
+        fn drop(&mut self) {
+            panic!("worker state drop failed");
+        }
+    }
+
+    let mut thread = FluxReactorThread::new();
+    thread.spawn_with(|_| Ok(PanicOnDrop)).unwrap();
+    assert!(thread.stop().unwrap_err().to_string().contains("panicked"));
+    assert!(thread.stop().is_ok());
+}
+
+#[test]
+fn reactor_thread_can_be_moved_to_another_thread() {
+    let mut worker = FluxReactorThread::new();
+    worker.spawn().unwrap();
+    std::thread::spawn(move || worker.stop().unwrap())
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn reactor_thread_can_be_stopped_or_dropped_on_its_worker() {
+    use flux_sys::core::{
+        flux_reactor_t, flux_timer_watcher_create, flux_watcher_destroy, flux_watcher_start,
+        flux_watcher_t,
+    };
+    use std::ffi::c_void;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Context {
+        owner: mpsc::Receiver<FluxReactorThread>,
+        result: mpsc::Sender<bool>,
+        done: mpsc::Sender<()>,
+        explicit_stop: bool,
+    }
+    struct State {
+        watcher: *mut flux_watcher_t,
+        context: Box<Context>,
+    }
+    impl Drop for State {
+        fn drop(&mut self) {
+            unsafe { flux_watcher_destroy(self.watcher) };
+            let _ = self.context.done.send(());
+        }
+    }
+    unsafe extern "C" fn callback(
+        _reactor: *mut flux_reactor_t,
+        _watcher: *mut flux_watcher_t,
+        _events: i32,
+        arg: *mut c_void,
+    ) {
+        let context = unsafe { &mut *arg.cast::<Context>() };
+        let success = match context.owner.recv_timeout(Duration::from_secs(3)) {
+            Ok(mut owner) => {
+                if context.explicit_stop {
+                    owner.stop().is_err()
+                } else {
+                    drop(owner);
+                    true
+                }
+            }
+            Err(_) => false,
+        };
+        let _ = context.result.send(success);
+    }
+
+    for explicit_stop in [true, false] {
+        let (owner_tx, owner_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let (done_tx, done_rx) = mpsc::channel();
+        let mut owner = FluxReactorThread::new();
+        owner
+            .spawn_with(move |reactor| {
+                let mut context = Box::new(Context {
+                    owner: owner_rx,
+                    result: result_tx,
+                    done: done_tx,
+                    explicit_stop,
+                });
+                let watcher = unsafe {
+                    flux_timer_watcher_create(
+                        reactor.as_mut_ptr(),
+                        0.0,
+                        0.0,
+                        Some(callback),
+                        (&mut *context as *mut Context).cast(),
+                    )
+                };
+                if watcher.is_null() {
+                    return Err(crate::error::FluxError::Io(std::io::Error::last_os_error()));
+                }
+                unsafe { flux_watcher_start(watcher) };
+                Ok(State { watcher, context })
+            })
+            .unwrap();
+        assert!(owner_tx.send(owner).is_ok());
+        assert!(result_rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        done_rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    }
 }

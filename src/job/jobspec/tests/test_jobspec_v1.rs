@@ -257,7 +257,7 @@ fn from_nest_command_with_inline_conf_adds_file() {
         .unwrap();
 
     let cmd = &js.tasks[0].command;
-    assert!(cmd.contains(&"-c{{tmpdir}}/conf.json".to_string()));
+    assert!(cmd.iter().any(|arg| arg == "-c{{tmpdir}}/conf.json"));
 
     let files = js.get_attr("system.files").unwrap().as_object().unwrap();
     assert!(files.contains_key("conf.json"));

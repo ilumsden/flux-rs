@@ -2,7 +2,7 @@ use std::ffi::CString;
 
 use flux_sys::core::{flux_service_register, flux_service_unregister, flux_t};
 
-use crate::error::{FluxError, Result};
+use crate::error::{FluxError, Result, flux_try};
 use crate::flux_ptr_management::{FromFluxPtrNoArgs, PossiblyDroppablePtr};
 use crate::future::FluxFuture;
 use crate::handle::FluxHandle;
@@ -13,7 +13,10 @@ pub fn register_service<State: PossiblyDroppablePtr<flux_t>>(
     name: &str,
 ) -> Result<()> {
     let c_name = CString::new(name)?;
-    let ptr = unsafe { flux_service_register(handle.h.as_mut_ptr(), c_name.as_ptr()) };
+    let ptr = flux_try!(flux_service_register(
+        handle.h.as_mut_ptr(),
+        c_name.as_ptr()
+    ))?;
     let rpc_future = Rpc::from(unsafe { FluxFuture::from_ptr(ptr)? });
     match rpc_future.get() {
         Ok(_) => Ok(()),
@@ -46,7 +49,10 @@ pub fn unregister_service<State: PossiblyDroppablePtr<flux_t>>(
     name: &str,
 ) -> Result<()> {
     let c_name = CString::new(name)?;
-    let ptr = unsafe { flux_service_unregister(handle.h.as_mut_ptr(), c_name.as_ptr()) };
+    let ptr = flux_try!(flux_service_unregister(
+        handle.h.as_mut_ptr(),
+        c_name.as_ptr()
+    ))?;
     let rpc_future = Rpc::from(unsafe { FluxFuture::from_ptr(ptr)? });
     match rpc_future.get() {
         Ok(_) => Ok(()),

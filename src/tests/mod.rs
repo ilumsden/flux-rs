@@ -7,6 +7,7 @@ mod test_hostlist;
 mod test_idset;
 mod test_msg;
 mod test_msg_handler;
+mod test_plugin;
 mod test_reactor;
 mod test_request;
 mod test_response;
