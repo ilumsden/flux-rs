@@ -1639,3 +1639,31 @@ fn then_callback_panic_with_handle_backed_future_is_contained() {
         assert!(reactor.run(ReactorFlags::NOWAIT).is_ok());
     });
 }
+
+#[test]
+fn initializer_panic_is_contained_in_then_and_wait_contexts() {
+    use crate::handle::{FluxHandle, HandleFlags};
+
+    for wait_context in [false, true] {
+        let handle = FluxHandle::new_from_str_uri("", HandleFlags::NONE).unwrap();
+        let called = Rc::new(Cell::new(false));
+        let called_in_init = called.clone();
+        let mut future = FluxFuture::new(move |future| {
+            called_in_init.set(true);
+            future.fulfill(None::<Box<()>>).unwrap();
+            panic!("intentional initializer panic");
+        })
+        .unwrap();
+        future.set_flux(&handle);
+        // The future retains the associated handle even after the caller drops theirs.
+        drop(handle);
+
+        if wait_context {
+            assert!(future.wait_for(1.0).unwrap());
+        } else {
+            future.then(-1.0, |_| {}).unwrap();
+        }
+        assert!(called.get());
+        assert!(future.get().is_ok());
+    }
+}

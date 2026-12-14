@@ -296,9 +296,11 @@ fn report_callback_panic(
     } else {
         "UNKNOWN PANIC"
     };
-    // SAFETY: this runs inside a callback that Flux invoked from the reactor running on this
-    // thread, which is the same context in which `msg_handler_trampoline` logs through its
-    // handle. The handle is therefore not being used concurrently by another thread.
+    // SAFETY: safe Rust use keeps the future, its associated handle, and reactor local to
+    // this thread. Foreign aliases created through unsafe APIs must not concurrently use
+    // those objects. In Flux 0.89 the future retains its associated handle, or its temporary
+    // wait-context clone, for the duration of the callback. Initializers can run synchronously
+    // during `then` or `wait_for`, not only during a reactor dispatch.
     match unsafe { future.get_flux() } {
         Ok(handle) => flux_log_error!(
             handle,
@@ -662,9 +664,10 @@ impl<State: PossiblyDroppablePtr<flux_future_t>> FluxFuture<State> {
     /// on another thread causes an un-synchronized C data race and undefined behavior.
     ///
     /// You must ensure that no other thread is concurrently ticking the reactor
-    /// or mutating the handle while using the returned `FluxHandle`.
-    ///
-    /// In single-threaded environments, this method is completely safe.
+    /// or accessing the handle in a conflicting way while using the returned `FluxHandle`.
+    /// The associated native handle must remain valid for the entire use of the borrow.
+    /// External C aliases and unsafe Rust pointer conversions must obey these requirements
+    /// even if the Rust wrappers themselves are thread-local.
     pub unsafe fn get_flux(&self) -> Result<BorrowedFluxHandle<'_>> {
         let ptr = flux_try!(flux_future_get_flux(self.c_future.as_mut_ptr()))?;
         unsafe { FluxHandle::borrow_ptr(ptr) }
@@ -767,8 +770,9 @@ impl<State: PossiblyDroppablePtr<flux_future_t>> FluxFuture<State> {
         let error = (rc == -1).then(std::io::Error::last_os_error);
         unsafe { (*bridge).value.native_registration_in_progress = false };
         if rc == -1 {
-            // In Flux 0.89 the failure paths precede installation of the new
-            // callback. Capture errno before cleanup runs user destructors.
+            // The inspected Flux releases v0.71.0 through v0.91.0 return errors
+            // before installing the callback; watcher or timeout state may still
+            // have changed. Errno was captured before any callback cleanup.
             rollback_continuation(future_ptr, ContinuationSlot::Then, &current, previous);
             return Err(FluxError::System(
                 "flux_future_then",
