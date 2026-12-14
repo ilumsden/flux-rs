@@ -76,7 +76,14 @@ assert_not_send_sync!(
     JobResult,
     AsyncJobStatus,
     AsyncJobResult,
+    crate::async_driver::AsyncHandler,
 );
+
+#[cfg(feature = "tokio")]
+assert_not_send_sync!(crate::async_driver::TokioDriver);
+
+#[cfg(feature = "smol")]
+assert_not_send_sync!(crate::async_driver::SmolDriver);
 
 #[cfg(feature = "jobtap")]
 assert_not_send_sync!(
@@ -110,4 +117,43 @@ fn thread_transfer_traits() {
     assert_send::<OwnedPluginArgs>();
     assert_send::<FluxReactorThread>();
     assert_borrowed_send(&());
+}
+
+#[test]
+fn owned_send_wrappers_support_sequential_thread_handoff() {
+    use crate::hostlist::Hostlist;
+    use crate::idset::{Idset, IdsetFlags};
+    use crate::kvs::{KvsFlags, KvsTransaction};
+    use crate::plugin::{PluginArgUpdateDirection, PluginArgs};
+
+    let mut ids = Idset::new(0, IdsetFlags::AUTOGROW).unwrap();
+    ids.insert(1).unwrap();
+    let mut hosts = Hostlist::new().unwrap();
+    hosts.push("node1").unwrap();
+    let mut txn = KvsTransaction::new().unwrap();
+    txn.put("first", b"one", KvsFlags::NONE).unwrap();
+    let mut args = PluginArgs::new().unwrap();
+    args.insert_input("first", 1_u32, false).unwrap();
+    args.update(PluginArgUpdateDirection::PushToC).unwrap();
+
+    let (ids, mut hosts, txn, mut args) = std::thread::spawn(move || {
+        assert!(ids.contains(1));
+        ids.insert(2).unwrap();
+        assert_eq!(hosts.nth(0).as_deref(), Some("node1"));
+        hosts.push("node2").unwrap();
+        txn.put("second", b"two", KvsFlags::NONE).unwrap();
+        args.update(PluginArgUpdateDirection::PullFromC).unwrap();
+        assert_eq!(args.get_input::<u32>("first"), Some(1));
+        args.insert_output("second", 2_u32, false).unwrap();
+        args.update(PluginArgUpdateDirection::PushToC).unwrap();
+        (ids, hosts, txn, args)
+    })
+    .join()
+    .unwrap();
+
+    assert!(ids.contains(2));
+    assert_eq!(hosts.nth(1).as_deref(), Some("node2"));
+    args.update(PluginArgUpdateDirection::PullFromC).unwrap();
+    assert_eq!(args.get_output::<u32>("second"), Some(2));
+    drop(txn);
 }

@@ -213,8 +213,15 @@ impl Drop for DropFlag {
 fn wait_drops_pending_local_tasks_and_captured_handle() {
     let mut driver = driver();
     driver.initialize(handle()).unwrap();
+    struct OwnerThreadDrop(Rc<Cell<bool>>, std::thread::ThreadId);
+    impl Drop for OwnerThreadDrop {
+        fn drop(&mut self) {
+            assert_eq!(self.1, std::thread::current().id());
+            self.0.set(true);
+        }
+    }
     let dropped = Rc::new(Cell::new(false));
-    let guard = DropFlag(dropped.clone());
+    let guard = OwnerThreadDrop(dropped.clone(), std::thread::current().id());
     let local_handle = driver.handle().unwrap();
     let task = driver.spawn_local(async move {
         let _guard = guard;
