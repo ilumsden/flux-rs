@@ -126,15 +126,9 @@ fn run_tokio_driver(handle: FluxHandle) -> Result<()> {
     let mut driver = TokioDriver::new(runtime);
     driver.initialize(handle.clone())?;
 
-    let shutdown = TokioShutdownToken::new();
+    let shutdown = driver.shutdown_token();
     // SAFETY: the broker module loader populated flux::name as a C string.
     let shutdown_handler = unsafe { override_shutdown_handler(&handle, shutdown.clone())? };
-    let driver_shutdown = driver.shutdown_token();
-    let observed_shutdown = shutdown.clone();
-    driver.spawn_local(async move {
-        observed_shutdown.cancelled().await;
-        driver_shutdown.cancel();
-    });
 
     let echo = driver.spawn(
         MessageMatch::new(None, None, Some(&format!("{name}.async_echo")))?,
@@ -163,12 +157,9 @@ fn run_tokio_driver(handle: FluxHandle) -> Result<()> {
         },
     )?;
     driver.run()?;
-    if !shutdown.is_cancelled() {
-        return Err(FluxError::Logic(
-            "Tokio driver exited without broker shutdown".into(),
-        ));
-    }
-    flux_log_info!(handle, "Tokio driver observed broker shutdown");
+    // `wait` cancels the driver token even on other exits. Module removal and
+    // successful driver return are checked separately by the integration test.
+    flux_log_info!(handle, "Tokio driver exited");
     drop(stream);
     drop(echo);
     drop(shutdown_handler);

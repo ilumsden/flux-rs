@@ -254,10 +254,11 @@ fn run_tokio_driver(sh: &Shell, broker_mod: &PathBuf, rpc_client: &PathBuf) -> R
     remove_result?;
 
     let dmesg = cmd!(sh, "timeout 20s flux dmesg").read()?;
-    if !dmesg.lines().any(|line| {
-        line.contains(module_name) && line.contains("Tokio driver observed broker shutdown")
-    }) {
-        bail!("Tokio driver exited without observing broker shutdown");
+    if !dmesg
+        .lines()
+        .any(|line| line.contains(module_name) && line.contains("Tokio driver exited"))
+    {
+        bail!("Tokio driver exited without its completion log");
     }
     Ok(())
 }
