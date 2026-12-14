@@ -206,7 +206,9 @@ fn broker_one_shot_and_panic_responses() {
         .spawn(
             matcher("rust-handler-test.echo"),
             MessageRolemask::ALL,
-            |req| Ok(req.decode()?.payload.unwrap_or_default().to_vec()),
+            |req: &flux_core::request::BorrowedRequest<'_>| {
+                Ok(req.decode()?.payload.unwrap_or_default().to_vec())
+            },
             move |data| {
                 let calls = worker_calls.clone();
                 async move {

@@ -11,10 +11,11 @@ use flux_sys::core::{FLUX_O_NONBLOCK, flux_flags_get};
 use super::ShutdownToken;
 use crate::error::{FluxError, Result};
 use crate::flux_log_error;
+use crate::flux_ptr_management::PossiblyDroppablePtr;
 use crate::handle::OwnedFluxHandle;
 use crate::msg::{MessageMatch, MessageRolemask, MessageType};
 use crate::msg_handler::OwnedMsgHandler;
-use crate::request::OwnedRequest;
+use crate::request::{BorrowedRequest, OwnedRequest, Request};
 
 // async-channel allocates its bounded queue eagerly for each request.
 // TODO consider making these configurable through either arguments or env vars
@@ -189,7 +190,11 @@ impl Drop for AsyncHandler {
     }
 }
 
-fn report_error(handle: &OwnedFluxHandle, request: &OwnedRequest, error: &FluxError) {
+fn report_error<State: PossiblyDroppablePtr<flux_sys::core::flux_msg_t>>(
+    handle: &OwnedFluxHandle,
+    request: &Request<State>,
+    error: &FluxError,
+) {
     if request.is_noresponse() {
         return;
     }
@@ -303,7 +308,7 @@ fn register<D, Decode, Work, Fut>(
 ) -> Result<AsyncHandler>
 where
     D: Send + 'static,
-    Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+    Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
     Work: Fn(D, StreamSender) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
@@ -334,7 +339,7 @@ where
         handle,
         matcher,
         Box::new(move |handle, _, msg| {
-            let request: OwnedRequest = msg.to_owned().into();
+            let request: BorrowedRequest<'_> = msg.into();
             if callback_shutdown.is_cancelled() || driver_shutdown.is_cancelled() {
                 report_error(
                     &handle,
@@ -367,6 +372,9 @@ where
                         return;
                     }
                 };
+            // The response task outlives this callback. Retain the original message's
+            // native reference after decoding; this does not copy its payload.
+            let request: OwnedRequest = request.msg.to_owned().into();
             let (sender, receiver, completion) = channel(capacity);
             let work = work.clone();
             let worker_shutdown = LocalCancellation::new();
@@ -435,7 +443,7 @@ pub fn register_oneshot<D, Decode, Work, Fut>(
 ) -> Result<AsyncHandler>
 where
     D: Send + 'static,
-    Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+    Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
     Work: Fn(D) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Option<Vec<u8>>>> + Send + 'static,
 {
@@ -485,7 +493,7 @@ pub fn register_streaming<D, Decode, Work, Fut>(
 ) -> Result<AsyncHandler>
 where
     D: Send + 'static,
-    Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+    Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
     Work: Fn(D, StreamSender) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<()>> + Send + 'static,
 {

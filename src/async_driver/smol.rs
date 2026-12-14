@@ -15,7 +15,7 @@ use crate::async_driver::{AsyncHandlerDriver, ShutdownToken};
 use crate::error::{FluxError, Result};
 use crate::handle::OwnedFluxHandle;
 use crate::msg::{MessageMatch, MessageRolemask};
-use crate::request::OwnedRequest;
+use crate::request::BorrowedRequest;
 
 /// Smol-compatible cancellation signal using channel closure as a broadcast.
 ///
@@ -210,7 +210,7 @@ impl AsyncHandlerDriver for SmolDriver {
     ) -> Result<AsyncHandler>
     where
         D: Send + 'static,
-        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
         Work: Fn(D) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<Vec<u8>>>> + Send + 'static,
     {
@@ -237,7 +237,7 @@ impl AsyncHandlerDriver for SmolDriver {
     ) -> Result<AsyncHandler>
     where
         D: Send + 'static,
-        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
         Work: Fn(D, StreamSender) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static,
     {
@@ -265,7 +265,7 @@ impl AsyncHandlerDriver for SmolDriver {
     ) -> Result<AsyncHandler>
     where
         D: Send + 'static,
-        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
         Work: Fn(D) -> Result<Option<Vec<u8>>> + Send + Sync + 'static,
     {
         Err(FluxError::Logic(
@@ -286,7 +286,7 @@ impl AsyncHandlerDriver for SmolDriver {
     ) -> Result<AsyncHandler>
     where
         D: Send + 'static,
-        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
         Work: Fn(D, StreamSender) -> Result<()> + Send + Sync + 'static,
     {
         Err(FluxError::Logic(

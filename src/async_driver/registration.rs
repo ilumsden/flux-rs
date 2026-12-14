@@ -3,12 +3,14 @@ use std::future::Future;
 use super::{AsyncDriver, AsyncHandler, StreamSender};
 use crate::error::Result;
 use crate::msg::{MessageMatch, MessageRolemask};
-use crate::request::OwnedRequest;
+use crate::request::BorrowedRequest;
 
 /// Registers asynchronous request handlers with a driver.
 ///
 /// Keep the returned handler guard alive while the registration is needed.
 /// Blocking handlers may be unavailable depending on the driver's scheduler.
+/// Decoders receive a borrowed request on the reactor thread and must return
+/// owned `Send` data for the worker. The request cannot escape the decoder.
 pub trait AsyncHandlerDriver: AsyncDriver {
     /// Register a one-shot handler that runs its worker asynchronously.
     fn spawn<D, Decode, Work, Fut>(
@@ -20,7 +22,7 @@ pub trait AsyncHandlerDriver: AsyncDriver {
     ) -> Result<AsyncHandler>
     where
         D: Send + 'static,
-        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
         Work: Fn(D) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<Option<Vec<u8>>>> + Send + 'static;
 
@@ -37,7 +39,7 @@ pub trait AsyncHandlerDriver: AsyncDriver {
     ) -> Result<AsyncHandler>
     where
         D: Send + 'static,
-        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
         Work: Fn(D, StreamSender) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<()>> + Send + 'static;
 
@@ -51,7 +53,7 @@ pub trait AsyncHandlerDriver: AsyncDriver {
     ) -> Result<AsyncHandler>
     where
         D: Send + 'static,
-        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
         Work: Fn(D) -> Result<Option<Vec<u8>>> + Send + Sync + 'static;
 
     /// Register a bounded blocking stream handler, if the driver supports one.
@@ -67,6 +69,6 @@ pub trait AsyncHandlerDriver: AsyncDriver {
     ) -> Result<AsyncHandler>
     where
         D: Send + 'static,
-        Decode: Fn(&OwnedRequest) -> Result<D> + 'static,
+        Decode: Fn(&BorrowedRequest<'_>) -> Result<D> + 'static,
         Work: Fn(D, StreamSender) -> Result<()> + Send + Sync + 'static;
 }

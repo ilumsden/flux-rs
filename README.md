@@ -195,7 +195,9 @@ use flux_core::async_driver::{AsyncDriver, AsyncHandlerDriver, ShutdownToken};
 
 Streaming handlers use a bounded `async-channel` queue, with capacity supplied to `spawn_stream`
 or `spawn_blocking_stream`. The capacity must be between 1 and 65,536 responses, and the
-queue storage is allocated per request.
+queue storage is allocated per request. A handler's decoder receives a borrowed request on the
+reactor thread and returns owned `Send` data for the worker. For asynchronous replies, the
+driver retains a reference to the original request message; it does not copy its payload.
 
 For Tokio, enable the `tokio` feature and add Tokio as a direct dependency so your application can
 construct and pass in its runtime. The driver requires runtime I/O and time support. A current-
