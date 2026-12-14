@@ -1,13 +1,13 @@
 # Design decisions
 
 Decisions that shape the public API and the safety model of this crate. Each entry says
-what was decided, why, and the implementation status. Phase 2 is in progress and is not
-complete; test coverage of individual behaviors is not a completion claim.
+what was decided, why, and the implementation status. Phase 2 verification has passed and
+user sign-off is pending; coverage does not prove the absence of defects.
 
 ## 1. Awaiting Flux operations from async runtimes
 
-**Status:** Partially implemented. The local Tokio and Smol drivers, lifecycle, shutdown tokens,
-and handler APIs exist. Phase 2 remains in progress; see the remaining work below.
+**Status:** Implemented for Phase 2: local Tokio and Smol drivers, lifecycle, shutdown tokens,
+and handler APIs. Verification passed; sign-off is pending and deferred issues remain tracked.
 
 ### Decision
 
@@ -77,14 +77,16 @@ thread; async integration does not make those objects `Send`.
     guards stop matching and request cancellation when dropped; detached worker cancellation is
     cooperative and worker lifetimes still depend on the selected executor.
 
-Async-driver tests are organized as unit tests under `src/async_driver/tests/` and broker-backed
-integration tests in `tests/async_driver.rs`, `tests/async_driver_smol.rs`, and
-`tests/async_wrappers.rs`; all are included in `cargo xtask test-broker-rpc`. This organization
-does not imply that Phase 2 is complete.
+Async-driver unit tests are under `src/async_driver/tests/`. Broker-backed integration tests in
+`tests/async_driver.rs`, `tests/async_driver_smol.rs`, and `tests/async_wrappers.rs` are included
+in `cargo xtask test-broker-rpc`; the unit tests are run separately.
 
-Phase 2 is not complete. The remaining `Send`/`Sync` and owner-thread audits, cross-thread safety
-of independently copied messages, and unsafe `get_flux` use need to be resolved and verified
-before marking the phase done. The message-copy API convention itself has been implemented.
+Phase 2 verification passed; user sign-off remains. The message-copy API convention itself
+has been implemented; independently copied messages remain `!Send`, as described below. The
+`get_flux` use in callback panic reporting has been reviewed against Flux 0.89: its future retains
+the associated handle or the temporary wait-context clone, and safe Rust wrappers are local;
+external aliases must not access the underlying objects concurrently. This does not resolve the
+separate panic-payload or teardown-reentrancy cases in `OUTSTANDING_ISSUES.md`.
 
 ### Alternatives considered
 
@@ -95,22 +97,38 @@ before marking the phase done. The message-copy API convention itself has been i
 
 ## 2. Which types are `Send`
 
-**Status:** Decision documented; Phase 2 safety audit is in progress. Do not treat the table as
-proof that the complete audit is finished.
+**Status:** Phase 2 source review completed for the sampled Flux versions below; this is evidence
+for the agreed policy, not an upstream thread-safety guarantee.
 
-A type may be `Send` only if moving one value leaves no other Rust or C reference to the
-same mutable state on the original thread.
+A `Send` wrapper must permit movement to another thread without races or violations of native
+lifetime and thread-affinity requirements. C aliases require particular care: movement must not
+permit conflicting access on the original thread. Unsafe raw-pointer constructors place the
+relevant validity, aliasing, and thread-safety obligations on their callers.
 
 | Type | `Send` | Reason |
 |---|---|---|
 | `Idset`, `Hostlist` (owned and borrowed) | Yes | Standalone C data; `try_clone` makes a real copy. `Hostlist` has a mutable iteration cursor, so it stays `!Sync`. |
-| `KvsTransaction`, `PluginArgs` (owned and borrowed) | Yes | No sharing `Clone`; they never expose the underlying `json_t`. |
+| `KvsTransaction`, `PluginArgs` (owned and borrowed) | Yes | No sharing `Clone`; ordinary wrapper operations do not expose the underlying `json_t`. Raw-pointer users must uphold the aliasing contract. |
 | `Message` | `!Send` | `flux_msg_t` has a non-atomic reference count and a list link. `Clone` retains an alias, so moving one clone to another thread can race with an alias left behind. A deep copy alone does not make the aliasable wrapper safe to send. |
 | `FluxHandle`, `Reactor`, `FluxFuture`, `Rpc`, `MsgHandler`, `KvsDir`, `Plugin` | No | Reference-counted aliases that point at each other; everything registered on a handle runs on the thread that runs its reactor. |
 | `FluxReactorThread` | `Send`, not `Sync` | Owns a worker thread; concurrent use from several threads is not supported. |
 
 `ThreadDriver` was removed. `FluxReactorThread` is a separate reactor-thread utility, not the
 async driver abstraction.
+
+The Flux source inspected in the Phase 2 audit supports exclusive movement of the four
+currently `Send` wrappers: idset and hostlist own their data; transaction input is encoded into
+an owned operation array; and plugin arguments own their JSON values while the Rust maps are
+copies. Hostlist cursor methods return Rust-owned strings. No thread-affinity requirement was
+found in the inspected source or headers, but that is not an upstream cross-version guarantee.
+In particular, the Flux 0.89 `flux_kvs_commit` manual describes destroying the transaction after
+completion, while the inspected implementation serializes the operations during the call. Do
+not infer a broader transaction lifetime guarantee solely from this implementation. Borrowed
+wrappers additionally depend on their native owner staying valid and avoiding conflicting access.
+The cross-version pass sampled Flux v0.71.0, v0.83.0, v0.89.0, v0.91.0, and master as of Dec 14,
+2026; it did not inspect every patch release, platform, build configuration, or future version.
+No thread-affinity requirement was found in the sampled implementations. The Flux-native
+hostlist copy allocation-failure issue is recorded separately in `OUTSTANDING_ISSUES.md`.
 
 Note: decision 1 lets the `!Send` group be used by a local task on its owner thread. The
 `AsyncFluxFuture` and futures that carry Flux objects are `!Send`; only separately owned
@@ -125,14 +143,25 @@ count and return an owned wrapper to the same C object. A fallible independent c
 
 In particular, `Message::clone` retains a reference; it does not call `flux_msg_copy`. Independent
 message copying follows the `TryFrom`/`try_clone` convention and retains the `copy_payload` option.
-The convention is implemented; the safety audit is still required to determine whether
-independently copied messages can safely cross threads.
+The convention is implemented. In Flux 0.89, `flux_msg_copy` creates a distinct message without
+copying the original's aux data or JSON cache, but the current Rust type remains `!Send` even
+after an independent copy.
 
-Because `Clone` retains aliases, the cross-thread story for independently copied messages still
-needs resolution (for example, using a type with enforceable uniqueness). Until such a guarantee
-exists, do not rely on `Message` being `Send`; message handlers should receive borrowed messages.
+Because `Clone` retains aliases, making the existing type `Send` would also allow aliases of one
+native message to be used on different threads; its Flux 0.89 reference count is non-atomic.
+An independent copy may be a candidate for a separately designed type with enforceable uniqueness,
+but the inspected source does not establish a cross-version thread-safety guarantee. No new
+cross-thread message API is introduced by this audit; message handlers receive borrowed messages.
 
 ## Verification status
+
+On Dec 14, phase-level checks on Flux 0.89.0 passed: formatting, strict all-feature Clippy,
+workspace all-target/all-feature and no-default-feature checks, the full all-feature broker suite
+(1,157 unit, 13 integration, 7 doc tests), the no-default-feature suite (1,107 unit, 7 doc tests),
+and `cargo xtask test-broker-rpc`. Focused Valgrind runs passed for futures (133), async drivers
+(47), and thread-trait/handoff tests (2), with zero reported errors or definite or indirect leaks.
+Valgrind reported possibly lost allocations, and these tests do not exercise the deferred
+teardown-reentrancy hazard. Re-run relevant checks after later changes.
 
 The following verifications passed on Dec 11, 2026; rerun relevant checks after later edits:
 
@@ -146,15 +175,27 @@ The following verifications passed on Dec 11, 2026; rerun relevant checks after 
   leaks. Earlier `async_driver` (46) and `msg_handler` (37) runs also passed. These checks do not
   cover the separate teardown-reentrancy hazard documented in `OUTSTANDING_ISSUES.md`.
 
+On Dec 14, focused all-feature driver (47) and future (132) unit tests, Tokio and Smol
+broker-backed driver tests (9 and 2), and Tokio async-wrapper integration tests (2) passed. The
+driver and handler thread-trait assertions and Smol drop-thread check were added afterward and
+checked separately, along with formatting and strict all-feature Clippy.
+
+Also on Dec 14, `flux_future_then` source was compared across the v0.71.0–v0.91.0 minor release
+tags, v0.83.1, and master at `cd3e58bfabff474edb386baff08b8a2558b89e9a`. The identical function
+body returns errors before installing callback pointers and invokes the initializer afterward;
+it can still alter watcher or timeout state before failing. This supports callback-pointer
+rollback for the checked snapshots, not a guarantee for uninspected patches or future versions.
+The failed-replacement regression passed on Flux 0.89.0.
+
 ## Phase 2 completion status
 
-Implemented driver and handler behavior is described above, but Phase 2 is unfinished. In
-particular, Smol's optional external worker executor is not an internal thread pool, and neither
+Implemented driver and handler behavior is described above; verification passed and user
+sign-off is pending. In particular, Smol's optional external worker executor is not an internal
+thread pool, and neither
 it nor the local executor supplies a blocking scheduler. Both Smol blocking registration APIs
 return an error without registering/running the callbacks. Tokio single-thread mode runs local
 Flux tasks on the caller thread and rejects blocking-handler registration. Verification results
-are recorded above with their timing qualification. They do not establish completion of Phase 2;
-rerun relevant checks after subsequent edits.
+are recorded above with their timing qualification; rerun relevant checks after subsequent edits.
 
 Known issues outside the scheduled phase work are recorded in `OUTSTANDING_ISSUES.md` for eventual
 migration to GitHub once the code is upstreamed to `flux-framework/flux-rs`. In particular, the

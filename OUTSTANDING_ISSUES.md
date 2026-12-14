@@ -6,6 +6,22 @@ of the current phased hardening plan. Revalidate each finding against the then-c
 Flux versions before opening an issue. Evidence in `.reviews/` is local and gitignored; GitHub
 issues must include the relevant reproduction and context rather than relying on those files.
 
+## Flux hostlist copy can crash on allocation failure
+
+**Status:** Flux-native source-review finding; not reproduced. Independent of thread transfer.
+
+In Flux v0.71.0, v0.83.0, v0.89.0, and v0.91.0, `hostlist_copy` creates a hostlist with room for
+16 internal ranges. When copying more than 16 ranges, it calls `hostlist_resize` without checking
+the result. The resize overwrites its range-array pointer with `realloc`'s return value; if that
+allocation fails, the subsequent copy loop dereferences the null pointer. This crate's safe
+`Hostlist::try_clone` calls `hostlist_copy` and can encounter the native failure. Individual
+hostnames may be compressed into ranges, so the condition is **more than 16 internal ranges**,
+not merely more than 16 hosts.
+
+**Future work:** Confirm with allocation-failure injection, report or verify the fix in Flux
+itself, and identify affected releases. The inspected master source checks resize failure, but
+its fix has not been tested here or mapped to a release.
+
 ## Future callback can run during native teardown
 
 **Status:** Reproduced on Flux 0.89; deliberately deferred by the user. This affects an ordinary
@@ -27,6 +43,32 @@ teardown. Existing passing Valgrind filters do not exercise this case. Local rev
 **Future work:** Determine how to prevent dispatch before user capture destructors run, including
 C-owned references and reentrant cleanup. Consider whether Flux needs to stop/detach watchers
 before destroying aux data; validate against supported Flux versions and add a regression test.
+
+## Reporting a future callback panic can block waiting for a broker
+
+**Status:** Reproduced in a test on Flux 0.89 with `FLUX_URI=loop://`; deliberately deferred.
+Normal test execution under `flux start`, with a live broker, passed. The full range of affected
+connectors and production conditions has not been established.
+
+**What happens:** Rust catches a panic from a future callback so that it does not unwind into C.
+If the future has an associated Flux handle, the panic reporter tries to log the error using that
+handle. In the observed case, Flux logging first tried to determine the broker rank. Because the
+rank was not cached, Flux sent an `attr.get` RPC and synchronously waited for its response. The
+loop connector had no broker responding to that RPC, so the reporting call blocked and never
+returned. The original panic was caught; the hang occurs **while reporting it**, not while
+unwinding it.
+
+**Reproduction:** Run `initializer_panic_is_contained_in_then_and_wait_contexts` with
+`FLUX_URI=loop://` on Flux 0.89. The test associates a handle with a future, whose initializer
+fulfills the future and then intentionally panics. Calling `then` or `wait_for` invokes the
+initializer synchronously; the panic reporter then blocks in the nested rank RPC. The outer
+`wait_for(1.0)` timeout does not bound this separate synchronous logging operation. The test
+passes when run under `flux start` because a broker answers the request. A debugger observed the
+blocked logging/rank-RPC path; no general claim about all logging failures or connectors is made.
+
+**Future work:** Decide whether panic reporting can avoid unbounded synchronous broker requests
+while preserving useful logging, and test the chosen behavior with a bounded subprocess timeout.
+Until then, run the initializer-panic test with a real broker.
 
 ## Forced broker-module removal can abort the broker
 
